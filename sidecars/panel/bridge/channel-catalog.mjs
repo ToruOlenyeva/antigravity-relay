@@ -1527,11 +1527,7 @@ export function findFirstGcpProjectForEmail(cfg, email) {
   return "";
 }
 
-export const KNOWN_COMPANION_PROJECTS_BY_EMAIL = {
-  "toruolenyeva@gmail.com": "rising-fact-p41fc",
-  "linolenyeva@gmail.com": "prime-signifier-07sc6",
-  "2358541069qq@gmail.com": "valuable-broker-952s0"
-};
+export const KNOWN_COMPANION_PROJECTS_BY_EMAIL = {};
 
 export function isInternalConsumerPoolProject(projectId) {
   const pid = String(projectId || "").trim();
