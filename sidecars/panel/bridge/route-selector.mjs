@@ -308,6 +308,7 @@ export function selectBestPersonalRouteCandidate(baseFamily, cfg, excludedIds = 
   }
   const preferredTierKey = String(opts?.preferredTierKey || "").trim().toLowerCase();
   const allowFallback = opts?.allowFallback !== false;
+  const allowGroupFallback = Boolean(opts?.allowGroupFallback);
   const nowMs = Date.now();
   const isTemporarilyBlocked = (acc) => {
     const blockedUntil = Number(acc?.routeBlockedUntil || 0);
@@ -337,7 +338,11 @@ export function selectBestPersonalRouteCandidate(baseFamily, cfg, excludedIds = 
           if (id === targetLower) return true;
           return Array.isArray(m.variantIds) && m.variantIds.some((v) => String(v).toLowerCase() === targetLower);
         });
-        if (!matched && targetLower) continue;
+        if (!matched && targetLower) {
+          if (!allowGroupFallback) continue;
+          const fallbackGroup = findQuotaGroupForModel(poolQuota.quotaGroups || [], targetLower, null);
+          if (!fallbackGroup) continue;
+        }
 
         const dual = extractModelDualQuota(poolQuota, matched, baseFamily);
         if (dual.weeklyPct <= 0 || dual.fiveHourPct <= 0) continue;
@@ -553,4 +558,66 @@ export async function getValidPersonalAccessToken(cfg, targetAcc) {
     }
   }
   return isAlreadyExpired && !accessToken ? "" : accessToken;
+}
+
+/**
+ * 解析内部隐藏辅助模型（如 gemini-3.5-flash-lite）的路由目标与配额族，避免未入表后台请求漏入 follow_current 偷扣当前号额度。
+ */
+export function resolveInternalHelperRoute(rawModel, baseFamily, cfg) {
+  const routeMap = cfg?.routing?.models || {};
+  const raw = String(rawModel || "").trim();
+  const fam = String(baseFamily || "").trim();
+  const rawLower = raw.toLowerCase();
+  const rawUpper = raw.toUpperCase();
+  const famLower = fam.toLowerCase();
+
+  const explicit = routeMap[fam] || routeMap[raw] || routeMap[rawLower] || routeMap[rawUpper];
+  if (explicit) {
+    return { routeSpec: explicit, routingFamily: fam || raw, isInternalHelper: false };
+  }
+
+  const isFlashHelper =
+    /^gemini[-_\s0-9.]*(?:flash|lite)/i.test(rawLower) ||
+    /^gemini[-_\s0-9.]*(?:flash|lite)/i.test(famLower);
+  if (isFlashHelper) {
+    const inherited = routeMap["Gemini 3.8 Flash"] || routeMap["Gemini 4 Hydrogen"] || "auto_poll";
+    const routeSpec = (inherited && inherited !== "follow_current") ? inherited : "auto_poll";
+    return {
+      routeSpec,
+      routingFamily: "Gemini 3.8 Flash",
+      isInternalHelper: true
+    };
+  }
+
+  return {
+    routeSpec: "follow_current",
+    routingFamily: fam || raw,
+    isInternalHelper: false
+  };
+}
+
+/**
+ * 判断个人账号在指定模型（或所属配额组）下是否触及低额度/耗尽阈值。
+ */
+export function isPersonalAccountLowQuotaForModel(acc, modelOrFamily, poolKey, cfg) {
+  if (!acc || acc.channelType === "gcp" || acc.gcpProjectId) return false;
+  const thresholdPct = Number(cfg?.routing?.lowQuotaThresholdPct ?? 5);
+  const resolvedPool = poolKey || "daily";
+  const poolQuota = acc.cachedQuotaByPool?.[resolvedPool] || acc.cachedQuota;
+  if (!poolQuota || typeof poolQuota !== "object") return false;
+
+  const targetLower = String(modelOrFamily || "").trim().toLowerCase();
+  const models = poolQuota.availableModels || [];
+  const matched = models.find((m) => {
+    const id = (m.modelId || m.label || "").toLowerCase();
+    if (id === targetLower) return true;
+    return Array.isArray(m.variantIds) && m.variantIds.some((v) => String(v).toLowerCase() === targetLower);
+  }) || null;
+
+  if (!matched && !findQuotaGroupForModel(poolQuota.quotaGroups || [], targetLower, null)) {
+    return false;
+  }
+
+  const dual = extractModelDualQuota(poolQuota, matched, modelOrFamily);
+  return dual.weeklyPct <= thresholdPct || dual.fiveHourPct <= thresholdPct;
 }

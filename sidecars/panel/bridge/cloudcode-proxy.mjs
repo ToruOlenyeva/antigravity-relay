@@ -44,7 +44,9 @@ import {
   selectBestPersonalRouteCandidate,
   selectPinnedPersonalAccountCandidate,
   selectBestPersonalChannelForModel,
-  getValidPersonalAccessToken
+  getValidPersonalAccessToken,
+  resolveInternalHelperRoute,
+  isPersonalAccountLowQuotaForModel
 } from "./route-selector.mjs";
 import { createProxiedHttpsAgent } from "./net-proxy.mjs";
 
@@ -59,7 +61,9 @@ export {
   selectBestPersonalRouteCandidate,
   selectPinnedPersonalAccountCandidate,
   selectBestPersonalChannelForModel,
-  getValidPersonalAccessToken
+  getValidPersonalAccessToken,
+  resolveInternalHelperRoute,
+  isPersonalAccountLowQuotaForModel
 };
 
 function decodeCompressedBody(respBuf, contentEncoding) {
@@ -188,6 +192,8 @@ export async function proxyCloudCodeRequest(req, res, rawBodyBuf) {
   let parsedBodyJson = null;
   let rawModel = "";
   let baseFamily = "";
+  let routingFamily = "";
+  let isInternalHelperModel = false;
   let routeSpec = "follow_current";
 
   if (isGenerateEndpoint && rawBodyBuf && rawBodyBuf.length > 0) {
@@ -235,13 +241,10 @@ export async function proxyCloudCodeRequest(req, res, rawBodyBuf) {
           writeRelayConfig(cfg);
         }
       }
-      const routeMap = cfg.routing?.models || {};
-      routeSpec =
-        routeMap[baseFamily] ||
-        routeMap[rawModel] ||
-        routeMap[rawModel.toLowerCase()] ||
-        routeMap[rawModel.toUpperCase()] ||
-        "follow_current";
+      const resolvedRoute = resolveInternalHelperRoute(rawModel, baseFamily, cfg);
+      routeSpec = resolvedRoute.routeSpec;
+      routingFamily = resolvedRoute.routingFamily || baseFamily;
+      isInternalHelperModel = Boolean(resolvedRoute.isInternalHelper);
       if (parsedBodyJson.model) {
         parsedBodyJson.model = normalizeConsumerModelId(parsedBodyJson.model, cfg);
       }
@@ -281,10 +284,11 @@ export async function proxyCloudCodeRequest(req, res, rawBodyBuf) {
 
     if (isGenerateEndpoint && parsedBodyJson) {
       const bodyClone = JSON.parse(JSON.stringify(parsedBodyJson));
+      const effectiveFamily = routingFamily || baseFamily;
       if (routeSpec === "auto_poll" || targetTierKey) {
         let lastTokenFailedAcc = null;
         for (let tokTry = 0; tokTry < 6; tokTry++) {
-          const bestCand = selectBestPersonalRouteCandidate(baseFamily, cfg, excludedIds, tierSelectOpts);
+          const bestCand = selectBestPersonalRouteCandidate(effectiveFamily, cfg, excludedIds, tierSelectOpts);
           let candAcc = null;
           let candPool = defaultPool;
           const canUseActiveAsLastResort = Boolean(
@@ -318,7 +322,7 @@ export async function proxyCloudCodeRequest(req, res, rawBodyBuf) {
           if (lastTokenFailedAcc) {
             tokenErrorAcc = lastTokenFailedAcc;
           } else if (targetTierKey && !allowTierFallback) {
-            tierExhaustedError = { tierKey: targetTierKey, baseFamily };
+            tierExhaustedError = { tierKey: targetTierKey, baseFamily: effectiveFamily };
           }
         }
       } else if (pinnedCandidateAcc) {
@@ -327,7 +331,7 @@ export async function proxyCloudCodeRequest(req, res, rawBodyBuf) {
           for (let tokTry = 0; tokTry < 6; tokTry++) {
             const bestCand = selectPinnedPersonalAccountCandidate(
               pinnedCandidateAcc,
-              baseFamily,
+              effectiveFamily,
               cfg,
               excludedIds,
               { explicitPool: pinnedExplicitPool, allowFallback: true }
@@ -352,16 +356,16 @@ export async function proxyCloudCodeRequest(req, res, rawBodyBuf) {
           let chosenPool = pinnedExplicitPool || defaultPool;
           const chosenQuota = pinnedCandidateAcc.cachedQuotaByPool?.[chosenPool] || (chosenPool === defaultPool ? pinnedCandidateAcc.cachedQuota : null);
           const matchedChosen = (chosenQuota?.availableModels || []).find(
-            (m) => (m.modelId || m.label || "").toLowerCase() === baseFamily.toLowerCase()
+            (m) => (m.modelId || m.label || "").toLowerCase() === effectiveFamily.toLowerCase()
           );
-          const chosenDual = extractModelDualQuota(chosenQuota, matchedChosen, baseFamily);
+          const chosenDual = extractModelDualQuota(chosenQuota, matchedChosen, effectiveFamily);
           if (!pinnedExplicitPool && (chosenDual.weeklyPct <= 0 || chosenDual.fiveHourPct <= 0 || excludedIds.has(`${pinnedCandidateAcc.id}@${chosenPool}`))) {
             const altPool = chosenPool === "prod" ? "daily" : "prod";
             const altQuota = pinnedCandidateAcc.cachedQuotaByPool?.[altPool];
             const matchedAlt = (altQuota?.availableModels || []).find(
-              (m) => (m.modelId || m.label || "").toLowerCase() === baseFamily.toLowerCase()
+              (m) => (m.modelId || m.label || "").toLowerCase() === effectiveFamily.toLowerCase()
             );
-            const altDual = extractModelDualQuota(altQuota, matchedAlt, baseFamily);
+            const altDual = extractModelDualQuota(altQuota, matchedAlt, effectiveFamily);
             if (altDual.weeklyPct > 0 && altDual.fiveHourPct > 0 && !excludedIds.has(`${pinnedCandidateAcc.id}@${altPool}`)) {
               chosenPool = altPool;
             }
@@ -384,10 +388,37 @@ export async function proxyCloudCodeRequest(req, res, rawBodyBuf) {
             chosenPool = altPool;
           }
         }
-        routedTargetAcc = activePersonalAcc;
-        targetPool = chosenPool;
-        targetHostname = getCloudCodeHostnameForPool(targetPool);
-        resolvedToken = await getValidPersonalAccessToken(cfg, routedTargetAcc);
+        const shouldAutoRelayLow = Boolean(
+          cfg.routing?.autoRelayOnLowQuota !== false &&
+          isPersonalAccountLowQuotaForModel(activePersonalAcc, effectiveFamily || rawModel, chosenPool, cfg)
+        );
+        if (shouldAutoRelayLow) {
+          for (let tokTry = 0; tokTry < 6; tokTry++) {
+            const relayCand = selectBestPersonalRouteCandidate(
+              effectiveFamily || rawModel,
+              cfg,
+              excludedIds,
+              { allowGroupFallback: true }
+            );
+            if (!relayCand || relayCand.acc.id === activePersonalAcc.id) break;
+            const tok = await getValidPersonalAccessToken(cfg, relayCand.acc);
+            if (tok) {
+              routedTargetAcc = relayCand.acc;
+              targetPool = relayCand.pool;
+              targetHostname = getCloudCodeHostnameForPool(targetPool);
+              resolvedToken = tok;
+              break;
+            }
+            excludedIds.add(relayCand.acc.id);
+            excludedIds.add(`${relayCand.acc.id}@${relayCand.pool}`);
+          }
+        }
+        if (!routedTargetAcc || !resolvedToken) {
+          routedTargetAcc = activePersonalAcc;
+          targetPool = chosenPool;
+          targetHostname = getCloudCodeHostnameForPool(targetPool);
+          resolvedToken = await getValidPersonalAccessToken(cfg, routedTargetAcc);
+        }
       }
 
       outHeaders["Host"] = targetHostname;
@@ -409,6 +440,7 @@ export async function proxyCloudCodeRequest(req, res, rawBodyBuf) {
           rawModel,
           mappedModel: bodyClone.model || rawModel,
           baseFamily,
+          ...(effectiveFamily && effectiveFamily !== baseFamily ? { routingFamily: effectiveFamily } : {}),
           routeSpec,
           targetChannelId: routedTargetAcc.id,
           targetEmail: routedTargetAcc.email,
@@ -490,7 +522,13 @@ export async function proxyCloudCodeRequest(req, res, rawBodyBuf) {
           timeout: 120000
         },
         (upRes) => {
-          const isRetryableStatus = upRes.statusCode === 429 || upRes.statusCode === 401 || upRes.statusCode === 403;
+          const retryFamily = routingFamily || baseFamily;
+          const isHelperNotFoundRetry = Boolean(isInternalHelperModel && upRes.statusCode === 404);
+          const isRetryableStatus =
+            upRes.statusCode === 429 ||
+            upRes.statusCode === 401 ||
+            upRes.statusCode === 403 ||
+            isHelperNotFoundRetry;
           if (
             isGenerateEndpoint &&
             isRetryableStatus &&
@@ -526,11 +564,11 @@ export async function proxyCloudCodeRequest(req, res, rawBodyBuf) {
                 excludedIds.add(`${routedTargetAcc.id}@${targetPool}`);
                 const hasFallback =
                   ((routeSpec === "auto_poll" || Boolean(targetTierKey)) &&
-                    Boolean(selectBestPersonalRouteCandidate(baseFamily, cfg, excludedIds, tierSelectOpts))) ||
+                    Boolean(selectBestPersonalRouteCandidate(retryFamily, cfg, excludedIds, tierSelectOpts))) ||
                   Boolean(
                     pinnedCandidateAcc &&
                     allowTierFallback &&
-                    selectPinnedPersonalAccountCandidate(pinnedCandidateAcc, baseFamily, cfg, excludedIds, {
+                    selectPinnedPersonalAccountCandidate(pinnedCandidateAcc, retryFamily, cfg, excludedIds, {
                       explicitPool: pinnedExplicitPool,
                       allowFallback: true
                     })
@@ -553,6 +591,9 @@ export async function proxyCloudCodeRequest(req, res, rawBodyBuf) {
               });
               return;
             }
+            if (isHelperNotFoundRetry) {
+              excludedIds.add(routedTargetAcc.id);
+            }
             excludedIds.add(`${routedTargetAcc.id}@${targetPool}`);
             const altPool = targetPool === "prod" ? "daily" : "prod";
             const hasExplicitPoolLock = typeof routeSpec === "string" &&
@@ -560,20 +601,22 @@ export async function proxyCloudCodeRequest(req, res, rawBodyBuf) {
               routeSpec.indexOf("#") >= 0 &&
               routeSpec.indexOf("@", routeSpec.indexOf("#")) >= 0;
             const hasNextCandidate = (routeSpec === "auto_poll" || Boolean(targetTierKey))
-              ? Boolean(selectBestPersonalRouteCandidate(baseFamily, cfg, excludedIds, tierSelectOpts))
+              ? Boolean(selectBestPersonalRouteCandidate(retryFamily, cfg, excludedIds, tierSelectOpts))
               : (pinnedCandidateAcc && allowTierFallback
                   ? Boolean(
-                      selectPinnedPersonalAccountCandidate(pinnedCandidateAcc, baseFamily, cfg, excludedIds, {
+                      selectPinnedPersonalAccountCandidate(pinnedCandidateAcc, retryFamily, cfg, excludedIds, {
                         explicitPool: pinnedExplicitPool,
                         allowFallback: true
                       })
                     )
-                  : (!hasExplicitPoolLock && !excludedIds.has(`${routedTargetAcc.id}@${altPool}`)));
+                  : (!isHelperNotFoundRetry && !hasExplicitPoolLock && !excludedIds.has(`${routedTargetAcc.id}@${altPool}`)));
             if (hasNextCandidate) {
               upRes.resume();
-              setTimeout(() => {
-                probeChannelQuotaSnapshot(routedTargetAcc.id).catch(() => {});
-              }, 500);
+              if (!isHelperNotFoundRetry) {
+                setTimeout(() => {
+                  probeChannelQuotaSnapshot(routedTargetAcc.id).catch(() => {});
+                }, 500);
+              }
               executeUpstreamAttempt(attemptIdx + 1).then(resolve);
               return;
             }
