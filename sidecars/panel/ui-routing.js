@@ -796,6 +796,7 @@ function renderRoutingList() {
     : (state.routing?.models || {});
   const routeScope = isGcpScope ? "gcp" : "personal";
   const allowTierFallback = state.routing?.tierFallbackToAny !== false;
+  const allowAutoRetry = state.routing?.autoRetryOnTransientError !== false;
 
   const fallbackBarEl = document.getElementById("routingFallbackBar");
   const fallbackChkEl = document.getElementById("chkTierFallback");
@@ -831,6 +832,31 @@ function renderRoutingList() {
         fallbackHintEl.textContent = allowTierFallback
           ? (t.tierFallbackOnHint || "指定等级或账号耗尽 / 429 时自动回退到其他可用账号")
           : (t.tierFallbackOffHint || "严格锁定在所选等级或账号内，耗尽不跨号消耗额度");
+      }
+    }
+  }
+
+  const retryBarEl = document.getElementById("routingRetryBar");
+  const retryChkEl = document.getElementById("chkAutoRetry");
+  const retryTitleEl = document.getElementById("autoRetryTitle");
+  const retryHintEl = document.getElementById("autoRetryHint");
+  if (retryBarEl) {
+    const showRetryBar = !isGcpScope;
+    retryBarEl.style.display = showRetryBar ? "block" : "none";
+    if (showRetryBar) {
+      if (retryChkEl) {
+        retryChkEl.checked = allowAutoRetry;
+        if (!("switch" in HTMLInputElement.prototype)) {
+          retryChkEl.setAttribute("aria-checked", allowAutoRetry ? "true" : "false");
+        }
+      }
+      if (retryTitleEl) {
+        retryTitleEl.textContent = t.autoRetrySwitchTitle || "429 / 网络异常自动重试";
+      }
+      if (retryHintEl) {
+        retryHintEl.textContent = allowAutoRetry
+          ? (t.autoRetryOnHint || "遇到 429 限流、上游 5xx 或网络超时时自动退避重试当前请求")
+          : (t.autoRetryOffHint || "已关闭自动重试，遇到 429 或网络波动时立即返回原始报错");
       }
     }
   }
@@ -969,6 +995,33 @@ function initTierFallbackSwitch() {
       tierFallbackToAny: enabled,
       routeScope: "personal",
       customToast: enabled ? t.toastTierFallbackSavedOn : t.toastTierFallbackSavedOff
+    });
+  });
+}
+
+function initAutoRetrySwitch() {
+  const chk = document.getElementById("chkAutoRetry");
+  if (!chk || chk.dataset.boundSwitch) return;
+  chk.dataset.boundSwitch = "1";
+  const supportsNativeSwitch = "switch" in HTMLInputElement.prototype;
+  if (!supportsNativeSwitch) {
+    chk.classList.add("switch-fallback");
+    chk.setAttribute("role", "switch");
+    chk.setAttribute("aria-checked", chk.checked ? "true" : "false");
+  }
+  chk.addEventListener("change", () => {
+    const enabled = Boolean(chk.checked);
+    if (!state.routing || typeof state.routing !== "object") state.routing = {};
+    state.routing.autoRetryOnTransientError = enabled;
+    if (!supportsNativeSwitch) {
+      chk.setAttribute("aria-checked", enabled ? "true" : "false");
+    }
+    renderRoutingList();
+    const t = I18N[currentLang];
+    saveRoutingRule({
+      autoRetryOnTransientError: enabled,
+      routeScope: "personal",
+      customToast: enabled ? t.toastAutoRetrySavedOn : t.toastAutoRetrySavedOff
     });
   });
 }

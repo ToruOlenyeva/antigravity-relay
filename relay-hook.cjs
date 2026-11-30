@@ -391,6 +391,74 @@ function resolveHookInstanceMeta(relayCfg) {
   return instances.main || meta;
 }
 
+function resolveHookLsLogFile() {
+  const customDir = String(process.env.AGY_RELAY_USER_DATA_DIR || "").trim();
+  if (customDir) {
+    return path.join(customDir, "logs", "language_server.log");
+  }
+  if (process.platform === "win32") {
+    const appDataDir = (process.env.APPDATA && fs.existsSync(process.env.APPDATA))
+      ? process.env.APPDATA
+      : path.join(homeDir, "AppData", "Roaming");
+    return path.join(appDataDir, "Antigravity", "logs", "language_server.log");
+  }
+  if (process.platform === "darwin") {
+    return path.join(homeDir, "Library", "Application Support", "Antigravity", "logs", "language_server.log");
+  }
+  return path.join(homeDir, ".config", "Antigravity", "logs", "language_server.log");
+}
+
+function hasLsDriftedToDirectCloudCodeUrlForHook(expectedProxyUrl = "") {
+  try {
+    const lsLogFile = resolveHookLsLogFile();
+    if (!lsLogFile || !fs.existsSync(lsLogFile)) return false;
+    const st = fs.statSync(lsLogFile);
+    if (!st.size || st.size <= 0) return false;
+    const readSize = Math.min(st.size, 65536);
+    const fd = fs.openSync(lsLogFile, "r");
+    const buf = Buffer.alloc(readSize);
+    try {
+      fs.readSync(fd, buf, 0, readSize, Math.max(0, st.size - readSize));
+    } finally {
+      fs.closeSync(fd);
+    }
+    const tailText = buf.toString("utf8");
+    const pidMatches = [...tailText.matchAll(/Starting language server process with pid \d+/gi)];
+    const activeSegment = pidMatches.length > 0 && typeof pidMatches[pidMatches.length - 1].index === "number"
+      ? tailText.slice(pidMatches[pidMatches.length - 1].index)
+      : tailText;
+    const normalizedExpected = String(expectedProxyUrl || "").trim().replace(/\/+$/, "");
+    let lastLocalMountIdx = -1;
+    const lines = activeSegment.split(/\r?\n/);
+    let offset = 0;
+    for (const line of lines) {
+      const hasSetUrl = /(?:SetCloudCodeURL|cloud_code_url|CloudCodeURL)/i.test(line);
+      const hasLocalUrl = normalizedExpected
+        ? line.includes(normalizedExpected)
+        : /http:\/\/127\.0\.0\.1:809\d\b/i.test(line);
+      if (hasSetUrl && hasLocalUrl) {
+        lastLocalMountIdx = offset + line.length;
+      }
+      offset += line.length + 1;
+    }
+    const inspectSlice = lastLocalMountIdx >= 0 ? activeSegment.slice(lastLocalMountIdx) : activeSegment;
+    for (const line of inspectSlice.split(/\r?\n/)) {
+      if (!line) continue;
+      if (/antigravity-relay|local_proxy/i.test(line)) continue;
+      if (
+        /SetCloudCodeURL[^\r\n]*https:\/\/(?:daily-|autopush-)?cloudcode-pa\.googleapis\.com/i.test(line) ||
+        /\[AuthProvider\]\s*(?:SetProjectID|SetUserTier|RefreshToken|OnAuthStateChanged)/i.test(line) ||
+        /https:\/\/(?:daily-|autopush-)?cloudcode-pa\.googleapis\.com/i.test(line)
+      ) {
+        return true;
+      }
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
 async function ensureLocalCloudCodeProxyMounted(lsTarget, relayCfg, instMeta = null) {
   if (!lsTarget || !lsTarget.port || !lsTarget.csrf) return false;
   const savedProxyUrl = String(instMeta?.cloudCodeProxyUrl || relayCfg?.__meta__?.cloudCodeProxyUrl || "").trim();
@@ -406,14 +474,16 @@ async function ensureLocalCloudCodeProxyMounted(lsTarget, relayCfg, instMeta = n
       : 0
   );
   const syncedAgoMs = Date.now() - syncedAtMs;
+  const driftedToDirect = hasLsDriftedToDirectCloudCodeUrlForHook(proxyUrl);
   if (
+    !driftedToDirect &&
     instMeta &&
     instMeta.cloudCodeProxyMode === "local_proxy" &&
     Number(instMeta.cloudCodeProxyPid || 0) > 0 &&
     Number(instMeta.cloudCodeProxyPid) === Number(lsTarget.pid || 0) &&
     instMeta.cloudCodeProxyUrl === proxyUrl &&
     syncedAgoMs >= 0 &&
-    syncedAgoMs < 300000
+    syncedAgoMs < 120000
   ) {
     return true;
   }

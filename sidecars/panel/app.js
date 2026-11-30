@@ -15,8 +15,8 @@ let state = {
   oauthPending: false
 };
 
-// 顶部「账户模型额度」当前选中的查看通道 ID（空字符串表示跟随当前激活通道）
-let selectedQuotaChannelId = "";
+// 「通道与账号管理」中当前手风琴展开查看模型额度的通道 ID（空字符串表示全部收起）
+let expandedAccountQuotaId = "";
 // 第 2 板块「会话思维签名」当前选中的查看会话 ID（空字符串表示跟随当前活跃会话）
 let selectedTelemetryConvId = "";
 // 当前处于待二次确认删除状态的通道 ID
@@ -173,7 +173,8 @@ function applyI18n() {
   const tabPrefs = document.getElementById("tabPrefsBtn");
   if (tabPrefs) tabPrefs.textContent = t.tabPreferences || "偏好设置";
   document.getElementById("refreshBtn").textContent = t.refreshBtn;
-  document.getElementById("secCurrentTitle").textContent = t.secCurrentTitle;
+  const curTitleEl = document.getElementById("secCurrentTitle");
+  if (curTitleEl) curTitleEl.textContent = t.secCurrentTitle;
   const telTitleEl = document.getElementById("secTelemetryTitle");
   if (telTitleEl && t.secTelemetryTitle) {
     telTitleEl.textContent = t.secTelemetryTitle;
@@ -213,8 +214,6 @@ function renderAll() {
   const oauthBanner = document.getElementById("oauthPendingBanner");
   oauthBanner.style.display = state.oauthPending ? "flex" : "none";
 
-  renderSessionSelector();
-  renderQuotaGroups();
   renderSessionTelemetry();
   renderScrubSignaturesDrawer();
   renderMultiInstanceDrawer();
@@ -631,7 +630,6 @@ async function switchGoogleAccount(accountId, scrubSignatures = false) {
   const t = I18N[currentLang];
   clearTimeout(switchingFallbackTimer);
   try {
-    selectedQuotaChannelId = "";
     switchingAccountId = accountId;
     renderAccountList();
     showToast(t.toastAccountSwitching);
@@ -716,6 +714,9 @@ async function launchIsolatedInstance(accountId) {
 
 async function deleteAccountProfile(accountId) {
   try {
+    if (expandedAccountQuotaId === accountId) {
+      expandedAccountQuotaId = "";
+    }
     const res = await fetch("/api/delete-account", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -955,6 +956,7 @@ function dataFrontendVer(snap) {
 
 applyI18n();
 initTierFallbackSwitch();
+initAutoRetrySwitch();
 bindPanelVisibilityListeners();
 if (isPanelActuallyVisible()) {
   lastVisibleRefreshAt = Date.now();
@@ -962,9 +964,9 @@ if (isPanelActuallyVisible()) {
   if (typeof loadUpdaterStatus === "function") loadUpdaterStatus();
   ensureSseConnected();
 }
-// 仅按本地时钟每 60 秒刷新一次倒计时分钟数显示，不发起任何云端或状态网络轮询（零风控）
+// 仅按本地时钟每 60 秒刷新一次已展开账号的倒计时分钟数显示，不发起任何云端或状态网络轮询（零风控）
 setInterval(() => {
-  if (isPanelActuallyVisible() && !hasOpenCustomDropdown()) {
-    renderQuotaGroups();
+  if (isPanelActuallyVisible() && !hasOpenCustomDropdown() && typeof refreshExpandedAccountQuotaUi === "function") {
+    refreshExpandedAccountQuotaUi();
   }
 }, 60000);

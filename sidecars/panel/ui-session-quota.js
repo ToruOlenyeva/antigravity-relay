@@ -278,154 +278,6 @@ function renderSessionTelemetry() {
   renderTelemetryConvSelector(tel, viewedItem);
 }
 
-function renderSessionSelector() {
-  const mount = document.getElementById("sessionChannelSelectorMount");
-  if (!mount) return;
-  mount.innerHTML = "";
-  const active = state.activeAccount || {};
-  const activeChannelId = active.channelId || (active.email ? `${active.email}#personal` : "");
-  const accounts = state.accounts || [];
-
-  // 构建可查看余额的通道列表
-  const channelOptions = [];
-  const seen = new Set();
-
-  if (active.email && activeChannelId) {
-    const existingActive = accounts.find((a) => a.id === activeChannelId);
-    seen.add(activeChannelId);
-    channelOptions.push(existingActive || {
-      id: activeChannelId,
-      email: active.email,
-      tierCode: active.tierCode || "",
-      tierName: active.tierName || "",
-      channelType: active.gcpProjectId ? "gcp" : "personal",
-      gcpProjectId: active.gcpProjectId || ""
-    });
-  }
-
-  for (const acc of accounts) {
-    if (!seen.has(acc.id)) {
-      seen.add(acc.id);
-      channelOptions.push(acc);
-    }
-  }
-
-  const targetId = (selectedQuotaChannelId && seen.has(selectedQuotaChannelId))
-    ? selectedQuotaChannelId
-    : activeChannelId;
-  const currentViewed = channelOptions.find((c) => c.id === targetId) || {
-    id: activeChannelId,
-    email: active.email || "-",
-    channelType: active.gcpProjectId ? "gcp" : "personal",
-    gcpProjectId: active.gcpProjectId || ""
-  };
-
-  const isViewingActive = !selectedQuotaChannelId || currentViewed.id === activeChannelId;
-  const isGcp = currentViewed.channelType === "gcp" || Boolean(currentViewed.gcpProjectId);
-
-  const wrapper = document.createElement("div");
-  wrapper.className = "custom-dropdown session-selector-dropdown";
-
-  const trigger = document.createElement("button");
-  trigger.type = "button";
-  trigger.className = "dropdown-trigger";
-
-  const leftWrap = document.createElement("div");
-  leftWrap.className = "active-email-wrap";
-
-  const dot = document.createElement("span");
-  dot.className = "status-dot" + (state.lsOnline && isViewingActive ? " online" : "");
-  leftWrap.appendChild(dot);
-
-  const curBadge = getChannelBadgeInfo(currentViewed);
-  leftWrap.appendChild(createChannelBadgeNode(curBadge.badgeType, curBadge.badgeText, curBadge.badgeSubText));
-
-  const emailText = document.createElement("span");
-  emailText.className = "active-email";
-  emailText.textContent = isGcp && currentViewed.gcpProjectId
-    ? `${currentViewed.email} · ${currentViewed.gcpProjectId}`
-    : (currentViewed.email || "-");
-  leftWrap.appendChild(emailText);
-
-  const rightWrap = document.createElement("div");
-  rightWrap.className = "session-trigger-right";
-
-  const arrowSvg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
-  arrowSvg.setAttribute("class", "dropdown-arrow");
-  arrowSvg.setAttribute("viewBox", "0 0 16 16");
-  arrowSvg.setAttribute("fill", "none");
-  arrowSvg.innerHTML = `<path d="M4 6L8 10L12 6" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>`;
-  rightWrap.appendChild(arrowSvg);
-
-  trigger.appendChild(leftWrap);
-  trigger.appendChild(rightWrap);
-
-  const menu = document.createElement("div");
-  menu.className = "dropdown-menu";
-
-  for (const ch of channelOptions) {
-    const chIsGcp = ch.channelType === "gcp" || Boolean(ch.gcpProjectId);
-    const chIsActive = ch.id === currentViewed.id;
-    const item = document.createElement("div");
-    item.className = "dropdown-option" + (chIsActive ? " active" : "");
-
-    const itemLeft = document.createElement("div");
-    itemLeft.className = "active-email-wrap";
-
-    const itemDot = document.createElement("span");
-    itemDot.className = "status-dot" + (ch.id === activeChannelId && state.lsOnline ? " online" : "");
-    itemLeft.appendChild(itemDot);
-
-    const chBadge = getChannelBadgeInfo(ch);
-    itemLeft.appendChild(createChannelBadgeNode(chBadge.badgeType, chBadge.badgeText, chBadge.badgeSubText));
-
-    const itemLabel = document.createElement("span");
-    itemLabel.className = "dropdown-option-label";
-    itemLabel.textContent = chIsGcp && ch.gcpProjectId
-      ? `${ch.email} · ${ch.gcpProjectId}`
-      : ch.email;
-    itemLeft.appendChild(itemLabel);
-
-    const itemRight = document.createElement("div");
-    itemRight.className = "session-trigger-right";
-
-    const checkSvg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
-    checkSvg.setAttribute("class", "check-icon");
-    checkSvg.setAttribute("viewBox", "0 0 16 16");
-    checkSvg.setAttribute("fill", "none");
-    checkSvg.innerHTML = `<path d="M3.5 8.5L6.5 11.5L12.5 4.5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>`;
-    itemRight.appendChild(checkSvg);
-
-    item.appendChild(itemLeft);
-    item.appendChild(itemRight);
-
-    item.onclick = (ev) => {
-      ev.stopPropagation();
-      wrapper.classList.remove("open");
-      selectedQuotaChannelId = ch.id === activeChannelId ? "" : ch.id;
-      renderSessionSelector();
-      renderQuotaGroups();
-      if (typeof flushDeferredRender === "function") flushDeferredRender();
-      if (ch.id !== activeChannelId) {
-        probeChannelQuotaInBackground(ch.id);
-      }
-    };
-
-    menu.appendChild(item);
-  }
-
-  trigger.onclick = (ev) => {
-    ev.stopPropagation();
-    if (typeof toggleCustomDropdownWrapper === "function") {
-      toggleCustomDropdownWrapper(wrapper);
-    }
-  };
-
-  wrapper.appendChild(trigger);
-  wrapper.appendChild(menu);
-  mount.appendChild(wrapper);
-}
-
 let lastAutoProbedChannelId = "";
 let lastAutoProbedAt = 0;
 
@@ -446,9 +298,8 @@ async function probeChannelQuotaInBackground(channelId) {
         safeRenderAll();
       } else if (typeof renderAll === "function") {
         renderAll();
-      } else {
-        renderSessionSelector();
-        renderQuotaGroups();
+      } else if (typeof renderAccountList === "function") {
+        renderAccountList();
       }
     }
   } catch (e) {}
@@ -488,50 +339,43 @@ function getActivePersonalPoolUi() {
   return "daily";
 }
 
-function renderQuotaPoolSwitch(_isGcpChannel) {
-  const mount = document.getElementById("quotaPoolSwitchMount");
-  if (!mount) return;
-  mount.innerHTML = "";
-}
-
-// 1:1 对齐官方「使用量」弹窗：每个分组下把「周限额」和「5h limit」拆成独立行 + 右侧百分比 + SVG 圆环 + Resets in ...
-function renderQuotaGroups() {
-  const container = document.getElementById("quotaGroupsContainer");
-  container.innerHTML = "";
+// 为账号卡片内联抽屉构建配额与可用模型视图节点（支持个人通道双层限额组与 GCP 计费通道模型列表）
+function buildChannelQuotaPanelNode(acc, opts = {}) {
+  const container = document.createElement("div");
+  container.className = "quota-list account-quota-content";
   const t = I18N[currentLang];
   const activeChannelId = state.activeAccount?.channelId || "";
-  const targetChannelId = selectedQuotaChannelId || activeChannelId;
-  const viewedAcc = (state.accounts || []).find((a) => a.id === targetChannelId);
-  const isViewingActive = !selectedQuotaChannelId || selectedQuotaChannelId === activeChannelId;
+  const targetChannelId = acc?.id || "";
+  const isViewingActive = Boolean(targetChannelId && targetChannelId === activeChannelId);
   const isGcpChannel = Boolean(
-    viewedAcc
-      ? (viewedAcc.channelType === "gcp" || viewedAcc.gcpProjectId)
+    acc
+      ? (acc.channelType === "gcp" || acc.gcpProjectId)
       : state.activeAccount?.gcpProjectId
   );
 
-  renderQuotaPoolSwitch(isGcpChannel);
-
   const activePool = getActivePersonalPoolUi();
   const poolSnapshot = !isGcpChannel
-    ? (viewedAcc?.cachedQuotaByPool?.[activePool] ||
-       ((viewedAcc?.cachedQuota?.pool || viewedAcc?.cachedQuota?.quotaPool || "") === activePool
-         ? viewedAcc?.cachedQuota
+    ? (acc?.cachedQuotaByPool?.[activePool] ||
+       ((acc?.cachedQuota?.pool || acc?.cachedQuota?.quotaPool || "") === activePool
+         ? acc?.cachedQuota
          : null))
-    : (viewedAcc?.cachedQuota || null);
+    : (acc?.cachedQuota || null);
 
   const rawSourceGroups = !isGcpChannel
     ? (Array.isArray(poolSnapshot?.quotaGroups) && poolSnapshot.quotaGroups.length > 0
         ? poolSnapshot.quotaGroups
         : (isViewingActive && Array.isArray(state.quotaGroups) ? state.quotaGroups : []))
     : [];
-  let groups = rawSourceGroups.filter((g) => {
+  const groups = rawSourceGroups.filter((g) => {
     const gName = String(g?.displayName || g?.id || "").trim();
     const bks = Array.isArray(g?.buckets) ? g.buckets : [];
     if (/^all\s*models$/i.test(gName) || bks.length > 3) return false;
     return true;
   });
 
-  // 若查看的是 GCP 通道，顶部展示当前 GCP 计费模式（按量计费 Agent Platform / Gemini Enterprise）与可用模型芯片，绝对不显示剩余百分比
+  const isOrchUiModel = (m) => /^orchestrator\b|orchestrator[-_]|^model_placeholder_m(537|667|668)$/i.test(String(m?.label || m?.modelId || "").trim());
+
+  // GCP 通道展示计费模式与可用模型芯片（不显示剩余百分比）
   if (isGcpChannel) {
     const gcpCard = document.createElement("div");
     gcpCard.className = "gcp-billing-card";
@@ -539,8 +383,8 @@ function renderQuotaGroups() {
     const header = document.createElement("div");
     header.className = "gcp-billing-header";
 
-    const gcpMode = viewedAcc?.gcpBillingMode || state.activeAccount?.gcpBillingMode || "agent_platform";
-    const gcpLoc = viewedAcc?.gcpLocation || state.activeAccount?.gcpLocation || "global";
+    const gcpMode = acc?.gcpBillingMode || (isViewingActive ? state.activeAccount?.gcpBillingMode : "") || "agent_platform";
+    const gcpLoc = acc?.gcpLocation || (isViewingActive ? state.activeAccount?.gcpLocation : "") || "global";
     const locLabel = gcpLoc === "us" ? t.gcpRegionUs : gcpLoc === "eu" ? t.gcpRegionEu : t.gcpRegionGlobal;
     const title = document.createElement("span");
     title.className = "gcp-billing-title";
@@ -556,8 +400,7 @@ function renderQuotaGroups() {
     header.appendChild(pill);
     gcpCard.appendChild(header);
 
-    const isOrchUiModel = (m) => /^orchestrator\b|orchestrator[-_]|^model_placeholder_m(537|667|668)$/i.test(String(m?.label || m?.modelId || "").trim());
-    const rawGcpModels = viewedAcc?.cachedQuota?.availableModels || (isViewingActive ? state.availableModels : []) || [];
+    const rawGcpModels = acc?.cachedQuota?.availableModels || (isViewingActive ? state.availableModels : []) || [];
     const gcpModels = rawGcpModels.filter((m) => m && !isOrchUiModel(m));
     if (gcpModels.length > 0) {
       const modelsLabel = document.createElement("div");
@@ -577,18 +420,17 @@ function renderQuotaGroups() {
     }
 
     container.appendChild(gcpCard);
-    return;
+    return container;
   }
 
-  const isOrchUiModel = (m) => /^orchestrator\b|orchestrator[-_]|^model_placeholder_m(537|667|668)$/i.test(String(m?.label || m?.modelId || "").trim());
   const rawPersonalModels = Array.isArray(poolSnapshot?.availableModels) && poolSnapshot.availableModels.length > 0
     ? poolSnapshot.availableModels
     : (isViewingActive && Array.isArray(state.availableModels) ? state.availableModels : []);
   const personalModels = rawPersonalModels.filter((m) => m && !isOrchUiModel(m));
 
-  if (groups.length === 0 && !isGcpChannel) {
-    const hasAuthExp = Boolean(viewedAcc?.authExpired);
-    const hasProbeErr = Boolean(viewedAcc?.lastProbeError?.message);
+  if (groups.length === 0) {
+    const hasAuthExp = Boolean(acc?.authExpired);
+    const hasProbeErr = Boolean(acc?.lastProbeError?.message);
     if (!hasAuthExp && !hasProbeErr && personalModels.length > 0) {
       const groupEl = document.createElement("div");
       groupEl.className = "quota-group";
@@ -637,27 +479,29 @@ function renderQuotaGroups() {
 
       container.appendChild(groupEl);
       if (
-        viewedAcc?.cachedQuota?.probedVia !== "cloudcode_http" &&
+        opts.allowAutoProbe !== false &&
+        acc?.cachedQuota?.probedVia !== "cloudcode_http" &&
         targetChannelId &&
         (lastAutoProbedChannelId !== targetChannelId || Date.now() - lastAutoProbedAt > 8000)
       ) {
         probeChannelQuotaInBackground(targetChannelId);
       }
-      return;
+      return container;
     }
 
     const hint = document.createElement("div");
     hint.className = "section-hint" + ((hasAuthExp || hasProbeErr) ? " quota-error-hint" : "");
-    hint.style.padding = "6px 2px";
+    hint.style.padding = "2px 0";
     if (hasAuthExp) {
-      hint.textContent = t.quotaAuthExpiredHint || "登录凭据已过期，请点击下方账号卡片徽章重新登录";
+      hint.textContent = t.quotaAuthExpiredHint || "登录凭据已过期，请点击上方状态徽章重新登录";
     } else if (hasProbeErr) {
-      hint.textContent = t.quotaProbeFailedHint || "配额获取失败，请点击下方账号卡片异常徽章查看详情";
+      hint.textContent = t.quotaProbeFailedHint || "配额获取失败，请点击上方异常徽章查看详情";
     } else {
       hint.textContent = t.quotaNoCacheHint;
     }
     container.appendChild(hint);
     if (
+      opts.allowAutoProbe !== false &&
       !hasAuthExp &&
       !hasProbeErr &&
       targetChannelId &&
@@ -665,7 +509,7 @@ function renderQuotaGroups() {
     ) {
       probeChannelQuotaInBackground(targetChannelId);
     }
-    return;
+    return container;
   }
 
   for (const g of groups) {
@@ -742,4 +586,26 @@ function renderQuotaGroups() {
     modelsCard.appendChild(chipsWrap);
     container.appendChild(modelsCard);
   }
+
+  return container;
+}
+
+function refreshExpandedAccountQuotaUi() {
+  if (typeof expandedAccountQuotaId !== "string" || !expandedAccountQuotaId) return;
+  const listContainer = document.getElementById("accountListContainer");
+  if (!listContainer) return;
+  let targetCard = null;
+  for (const card of listContainer.querySelectorAll(".account-card")) {
+    if (card.dataset.accountId === expandedAccountQuotaId) {
+      targetCard = card;
+      break;
+    }
+  }
+  if (!targetCard) return;
+  const inner = targetCard.querySelector(".account-quota-drawer-inner");
+  if (!inner) return;
+  const acc = (state.accounts || []).find((a) => a.id === expandedAccountQuotaId);
+  if (!acc) return;
+  inner.innerHTML = "";
+  inner.appendChild(buildChannelQuotaPanelNode(acc, { allowAutoProbe: false }));
 }

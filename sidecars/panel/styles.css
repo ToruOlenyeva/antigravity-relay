@@ -569,12 +569,17 @@ button.danger:hover {
   background: var(--bg-subtle);
   display: flex;
   flex-direction: column;
-  gap: 7px;
-  transition: background-color 160ms var(--ease-modern);
+  gap: 0;
+  transition: background-color 160ms var(--ease-modern), box-shadow 180ms var(--ease-modern);
 }
 
 .account-card:hover {
   background: var(--bg-hover);
+}
+
+.account-card.expanded {
+  background: color-mix(in srgb, var(--primary) 6%, var(--bg-subtle));
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--primary) 26%, transparent);
 }
 
 .account-card.current {
@@ -582,7 +587,8 @@ button.danger:hover {
   box-shadow: inset 0 0 0 1.5px color-mix(in srgb, var(--success) 32%, transparent);
 }
 
-.account-card.current:hover {
+.account-card.current:hover,
+.account-card.current.expanded {
   background: color-mix(in srgb, var(--success) 13%, var(--bg-surface));
 }
 
@@ -596,9 +602,116 @@ button.danger:hover {
 .account-title-wrap {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 7px;
   min-width: 0;
   flex: 1;
+}
+
+.account-expand-trigger {
+  background: transparent;
+  color: inherit;
+  border: none;
+  padding: 2px 4px 2px 1px;
+  margin: 0;
+  min-height: 0;
+  height: auto;
+  flex: 1;
+  min-width: 0;
+  width: auto;
+  justify-content: flex-start;
+  gap: 7px;
+  font: inherit;
+  border-radius: 6px;
+  cursor: pointer;
+  text-align: left;
+  transition: color 140ms var(--ease-modern);
+}
+
+.account-expand-trigger:hover {
+  background: transparent;
+}
+
+.account-expand-trigger:active {
+  transform: none;
+}
+
+.account-expand-trigger:focus-visible {
+  outline: 2px solid var(--primary);
+  outline-offset: 2px;
+}
+
+.account-expand-trigger::before {
+  content: "";
+  width: 12px;
+  height: 12px;
+  flex-shrink: 0;
+  color: var(--text-muted);
+  background-color: currentColor;
+  mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath fill='none' stroke='%23000' stroke-width='2' stroke-linecap='round' stroke-linejoin='round' d='M4 6l4 4 4-4'/%3E%3C/svg%3E") no-repeat center / contain;
+  -webkit-mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath fill='none' stroke='%23000' stroke-width='2' stroke-linecap='round' stroke-linejoin='round' d='M4 6l4 4 4-4'/%3E%3C/svg%3E") no-repeat center / contain;
+  rotate: -90deg;
+}
+
+.account-expand-trigger[aria-expanded="true"]::before {
+  color: var(--primary);
+  rotate: 0deg;
+}
+
+.account-card.current .account-expand-trigger[aria-expanded="true"]::before {
+  color: var(--success);
+}
+
+.account-quota-drawer {
+  display: grid;
+  grid-template-rows: 0fr;
+  opacity: 0;
+  pointer-events: none;
+  contain: layout style;
+}
+
+.account-card.expanded > .account-quota-drawer {
+  grid-template-rows: 1fr;
+  opacity: 1;
+  pointer-events: auto;
+}
+
+.account-quota-drawer-clip {
+  overflow: hidden;
+  min-height: 0;
+}
+
+.account-quota-drawer-inner {
+  margin-top: 9px;
+  padding-top: 9px;
+  border-top: 1px solid var(--border-hairline);
+}
+
+.account-quota-content {
+  padding-top: 0;
+}
+
+.account-quota-drawer .gcp-model-chip {
+  background: var(--bg-surface);
+}
+
+[data-theme="dark"] .account-quota-drawer .gcp-model-chip {
+  background: color-mix(in srgb, var(--bg-surface) 80%, transparent);
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .account-expand-trigger::before {
+    transition: rotate 140ms cubic-bezier(0.2, 0, 0, 1), color 120ms cubic-bezier(0.2, 0, 0, 1);
+  }
+  .account-quota-drawer {
+    transition: grid-template-rows 140ms cubic-bezier(0.2, 0, 0, 1), opacity 110ms linear;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .account-expand-trigger::before,
+  .account-quota-drawer {
+    transition: none !important;
+  }
 }
 
 .channel-type-badge {
@@ -715,6 +828,7 @@ button.danger:hover {
   display: flex;
   flex-direction: column;
   gap: 6px;
+  margin-top: 7px;
   padding-top: 1px;
 }
 
@@ -802,8 +916,19 @@ button.danger:hover {
 }
 
 /* 模型与子智能体路由列表 */
+.routing-switches-group {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-bottom: 2px;
+}
+
 .routing-fallback-bar {
   margin-bottom: 2px;
+}
+
+.routing-switches-group .routing-fallback-bar {
+  margin-bottom: 0;
 }
 
 .routing-fallback-label {
@@ -1408,7 +1533,7 @@ button.danger:hover {
   display: flex;
   flex-direction: column;
   gap: 6px;
-  margin-top: 2px;
+  margin-top: 7px;
   padding: 9px 11px;
   border-radius: 8px;
   background: var(--danger-soft);
@@ -1868,10 +1993,37 @@ button.danger:hover {
   background: var(--bg-base);
 }
 
+[data-ui-style="classic"] .account-card.expanded {
+  border-color: var(--primary);
+  background: var(--bg-surface);
+  box-shadow: none;
+}
+
 [data-ui-style="classic"] .account-card.current {
   border-color: rgba(16, 185, 129, 0.55);
   background: rgba(16, 185, 129, 0.03);
   box-shadow: none;
+}
+
+[data-ui-style="classic"] .account-card.current.expanded {
+  border-color: rgba(16, 185, 129, 0.72);
+  background: rgba(16, 185, 129, 0.045);
+}
+
+[data-ui-style="classic"] .account-expand-trigger {
+  border: none;
+  border-radius: 5px;
+  background: transparent;
+  min-height: 0;
+  padding: 2px 4px 2px 1px;
+}
+
+[data-ui-style="classic"] .account-expand-trigger:hover {
+  background: transparent;
+}
+
+[data-ui-style="classic"] .account-quota-drawer .gcp-model-chip {
+  background: var(--bg-surface);
 }
 
 [data-ui-style="classic"] .channel-type-badge {

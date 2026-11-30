@@ -74,7 +74,8 @@ import {
   proxyCloudCodeRequest,
   getActiveCloudCodeProxyUrl,
   ensureCloudCodeProxyServer,
-  routeChannelEphemeral
+  routeChannelEphemeral,
+  hasLsDriftedToDirectCloudCodeUrl
 } from "./bridge/cloudcode-proxy.mjs";
 import {
   scrubRecentConversationsSignatures,
@@ -813,12 +814,14 @@ export async function fetchLiveSystemSnapshot(forceWinCred = false, opts = {}) {
     );
     const lastProxySyncAgo = Date.now() - syncedAtMs;
     const syncKey = `${ctx.instanceId}:${ls.pid}:${desiredProxyMode}:${targetUrl}`;
+    const driftedToDirect = desiredProxyMode === "local_proxy" && hasLsDriftedToDirectCloudCodeUrl(ctx.lsLogFile, targetUrl);
     const needsProxySync =
       instMeta.cloudCodeProxyPid !== ls.pid ||
       instMeta.cloudCodeProxyMode !== desiredProxyMode ||
       instMeta.cloudCodeProxyUrl !== targetUrl ||
+      driftedToDirect ||
       lastProxySyncAgo < 0 ||
-      lastProxySyncAgo > 300000;
+      lastProxySyncAgo > 120000;
     if (needsProxySync) {
       if (!globalThis.__agyInflightProxySyncMap) globalThis.__agyInflightProxySyncMap = new Map();
       let syncPromise = globalThis.__agyInflightProxySyncMap.get(syncKey);

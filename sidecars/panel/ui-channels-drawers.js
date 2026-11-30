@@ -652,6 +652,64 @@ function getCompactProbeErrorBadgeText(acc, t) {
   return t.probeErrorBadge || "探测异常";
 }
 
+function toggleAccountQuotaDrawer(acc, targetCard) {
+  const listContainer = document.getElementById("accountListContainer");
+  const accId = acc?.id || "";
+  if (!accId || !targetCard) return;
+  const willExpand = expandedAccountQuotaId !== accId;
+
+  if (listContainer) {
+    for (const otherCard of listContainer.querySelectorAll(".account-card.expanded")) {
+      if (otherCard === targetCard) continue;
+      otherCard.classList.remove("expanded");
+      const otherTrigger = otherCard.querySelector(".account-expand-trigger");
+      if (otherTrigger) otherTrigger.setAttribute("aria-expanded", "false");
+      const otherDrawer = otherCard.querySelector(".account-quota-drawer");
+      if (otherDrawer) {
+        otherDrawer.setAttribute("aria-hidden", "true");
+        otherDrawer.inert = true;
+      }
+    }
+  }
+
+  expandedAccountQuotaId = willExpand ? accId : "";
+  const trigger = targetCard.querySelector(".account-expand-trigger");
+  const drawer = targetCard.querySelector(".account-quota-drawer");
+  const inner = targetCard.querySelector(".account-quota-drawer-inner");
+
+  if (willExpand) {
+    if (inner && typeof buildChannelQuotaPanelNode === "function") {
+      inner.innerHTML = "";
+      inner.appendChild(buildChannelQuotaPanelNode(acc, { allowAutoProbe: true }));
+    }
+    if (drawer) {
+      drawer.inert = false;
+      drawer.setAttribute("aria-hidden", "false");
+    }
+    void targetCard.offsetHeight;
+    targetCard.classList.add("expanded");
+    if (trigger) trigger.setAttribute("aria-expanded", "true");
+
+    const activeChannelId = state.activeAccount?.channelId || "";
+    const hasAccountError = Boolean(acc.authExpired || acc.lastProbeError?.message);
+    if (
+      accId !== activeChannelId &&
+      !hasAccountError &&
+      typeof probeChannelQuotaInBackground === "function" &&
+      (typeof lastAutoProbedChannelId === "undefined" || lastAutoProbedChannelId !== accId || Date.now() - lastAutoProbedAt > 8000)
+    ) {
+      probeChannelQuotaInBackground(accId);
+    }
+  } else {
+    targetCard.classList.remove("expanded");
+    if (trigger) trigger.setAttribute("aria-expanded", "false");
+    if (drawer) {
+      drawer.setAttribute("aria-hidden", "true");
+      drawer.inert = true;
+    }
+  }
+}
+
 function buildAccountCardElement(acc, activeEmail, activeGcp) {
   const t = I18N[currentLang];
   const isGcpChannel = acc.channelType === "gcp" || Boolean(acc.gcpProjectId);
@@ -677,8 +735,10 @@ function buildAccountCardElement(acc, activeEmail, activeGcp) {
     (!isGcpChannel && otherPersonalInst && (otherPersonalInst.activeChannelId === acc.id || otherPersonalInst.email === acc.email))
   );
 
+  const isQuotaExpanded = Boolean(typeof expandedAccountQuotaId === "string" && expandedAccountQuotaId === acc.id);
   const card = document.createElement("div");
-  card.className = "account-card" + (isCurrent ? " current" : "");
+  card.className = "account-card" + (isCurrent ? " current" : "") + (isQuotaExpanded ? " expanded" : "");
+  card.dataset.accountId = acc.id || "";
 
   const top = document.createElement("div");
   top.className = "account-card-top";
@@ -686,13 +746,25 @@ function buildAccountCardElement(acc, activeEmail, activeGcp) {
   const titleWrap = document.createElement("div");
   titleWrap.className = "account-title-wrap";
 
+  const expandTrigger = document.createElement("button");
+  expandTrigger.type = "button";
+  expandTrigger.className = "account-expand-trigger";
+  expandTrigger.setAttribute("aria-expanded", isQuotaExpanded ? "true" : "false");
+  expandTrigger.title = currentLang === "zh" ? "展开/收起账号模型额度" : "Toggle account model quota";
+
   const badgeInfo = getChannelBadgeInfo(acc);
-  titleWrap.appendChild(createChannelBadgeNode(badgeInfo.badgeType, badgeInfo.badgeText, badgeInfo.badgeSubText));
+  expandTrigger.appendChild(createChannelBadgeNode(badgeInfo.badgeType, badgeInfo.badgeText, badgeInfo.badgeSubText));
 
   const emailEl = document.createElement("span");
   emailEl.className = "account-email";
   emailEl.textContent = acc.email || acc.id;
-  titleWrap.appendChild(emailEl);
+  expandTrigger.appendChild(emailEl);
+
+  expandTrigger.onclick = (ev) => {
+    ev.stopPropagation();
+    toggleAccountQuotaDrawer(acc, card);
+  };
+  titleWrap.appendChild(expandTrigger);
 
   const hasAccountError = Boolean(acc.authExpired || acc.lastProbeError?.message);
   const isErrorExpanded = Boolean(hasAccountError && expandedAccountErrorIds.has(acc.id));
@@ -995,6 +1067,23 @@ function buildAccountCardElement(acc, activeEmail, activeGcp) {
 
     card.appendChild(bottom);
   }
+
+  const quotaDrawer = document.createElement("div");
+  quotaDrawer.className = "account-quota-drawer";
+  quotaDrawer.setAttribute("aria-hidden", isQuotaExpanded ? "false" : "true");
+  quotaDrawer.inert = !isQuotaExpanded;
+
+  const quotaDrawerClip = document.createElement("div");
+  quotaDrawerClip.className = "account-quota-drawer-clip";
+
+  const quotaDrawerInner = document.createElement("div");
+  quotaDrawerInner.className = "account-quota-drawer-inner";
+  if (isQuotaExpanded && typeof buildChannelQuotaPanelNode === "function") {
+    quotaDrawerInner.appendChild(buildChannelQuotaPanelNode(acc, { allowAutoProbe: false }));
+  }
+  quotaDrawerClip.appendChild(quotaDrawerInner);
+  quotaDrawer.appendChild(quotaDrawerClip);
+  card.appendChild(quotaDrawer);
 
   return card;
 }

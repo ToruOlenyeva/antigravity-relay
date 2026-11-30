@@ -68,20 +68,7 @@
   </div>
 
   <div id="dashboardView">
-  <!-- 1. 账户模型额度（支持下拉选择任意已收录账号/通道查看实时配额与可用模型） -->
-  <div class="section-card">
-    <div class="section-header">
-      <span class="section-title" id="secCurrentTitle">账户模型额度</span>
-      <div id="quotaPoolSwitchMount"></div>
-    </div>
-
-    <div id="sessionChannelSelectorMount"></div>
-
-    <!-- 三大真实配额池（对齐官方双行：周限额 + 5 小时限额） -->
-    <div class="quota-list" id="quotaGroupsContainer"></div>
-  </div>
-
-  <!-- 2. 会话思维签名（独立板块：展示本实例当前项目各会话签名来源识别与清除签名抽屉） -->
+  <!-- 1. 会话思维签名（展示本实例当前项目各会话签名来源识别与清除签名抽屉） -->
   <div class="section-card">
     <div class="section-header">
       <div class="telemetry-header-left">
@@ -133,14 +120,26 @@
       <span class="section-hint" id="secRoutingHint">推理前自动切池</span>
     </div>
 
-    <div class="routing-fallback-bar" id="routingFallbackBar" style="display: none;">
-      <label class="routing-fallback-label" for="chkTierFallback">
-        <div class="routing-fallback-text">
-          <span class="routing-fallback-title" id="tierFallbackTitle">目标耗尽自动回退</span>
-          <span class="routing-fallback-hint" id="tierFallbackHint">指定等级或账号耗尽 / 429 时自动回退到其他可用账号</span>
-        </div>
-        <input id="chkTierFallback" class="routing-fallback-switch" type="checkbox" switch checked />
-      </label>
+    <div class="routing-switches-group">
+      <div class="routing-fallback-bar" id="routingFallbackBar" style="display: none;">
+        <label class="routing-fallback-label" for="chkTierFallback">
+          <div class="routing-fallback-text">
+            <span class="routing-fallback-title" id="tierFallbackTitle">目标耗尽自动回退</span>
+            <span class="routing-fallback-hint" id="tierFallbackHint">指定等级或账号耗尽 / 429 时自动回退到其他可用账号</span>
+          </div>
+          <input id="chkTierFallback" class="routing-fallback-switch" type="checkbox" switch checked />
+        </label>
+      </div>
+
+      <div class="routing-fallback-bar" id="routingRetryBar" style="display: none;">
+        <label class="routing-fallback-label" for="chkAutoRetry">
+          <div class="routing-fallback-text">
+            <span class="routing-fallback-title" id="autoRetryTitle">429 / 网络异常自动重试</span>
+            <span class="routing-fallback-hint" id="autoRetryHint">遇到 429 限流或临时网络波动时自动退避重试当前请求</span>
+          </div>
+          <input id="chkAutoRetry" class="routing-fallback-switch" type="checkbox" switch checked />
+        </label>
+      </div>
     </div>
 
     <div class="routing-list" id="modelRoutingContainer"></div>

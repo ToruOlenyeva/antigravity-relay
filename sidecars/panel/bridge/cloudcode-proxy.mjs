@@ -140,7 +140,72 @@ function recordProxyFailure(cfg, info) {
   writeRelayConfig(cfg);
 }
 
-export async function proxyCloudCodeRequest(req, res, rawBodyBuf) {
+export function hasLsDriftedToDirectCloudCodeUrl(lsLogFile, expectedProxyUrl = "") {
+  try {
+    if (!lsLogFile || !fs.existsSync(lsLogFile)) return false;
+    const st = fs.statSync(lsLogFile);
+    if (!st.size || st.size <= 0) return false;
+    const readSize = Math.min(st.size, 65536);
+    const fd = fs.openSync(lsLogFile, "r");
+    const buf = Buffer.alloc(readSize);
+    try {
+      fs.readSync(fd, buf, 0, readSize, Math.max(0, st.size - readSize));
+    } finally {
+      fs.closeSync(fd);
+    }
+    const tailText = buf.toString("utf8");
+    const pidMatches = [...tailText.matchAll(/Starting language server process with pid \d+/gi)];
+    const activeSegment = pidMatches.length > 0 && typeof pidMatches[pidMatches.length - 1].index === "number"
+      ? tailText.slice(pidMatches[pidMatches.length - 1].index)
+      : tailText;
+    const normalizedExpected = String(expectedProxyUrl || "").trim().replace(/\/+$/, "");
+    let lastLocalMountIdx = -1;
+    const lines = activeSegment.split(/\r?\n/);
+    let offset = 0;
+    for (const line of lines) {
+      const hasSetUrl = /(?:SetCloudCodeURL|cloud_code_url|CloudCodeURL)/i.test(line);
+      const hasLocalUrl = normalizedExpected
+        ? line.includes(normalizedExpected)
+        : /http:\/\/127\.0\.0\.1:809\d\b/i.test(line);
+      if (hasSetUrl && hasLocalUrl) {
+        lastLocalMountIdx = offset + line.length;
+      }
+      offset += line.length + 1;
+    }
+    const inspectSlice = lastLocalMountIdx >= 0 ? activeSegment.slice(lastLocalMountIdx) : activeSegment;
+    for (const line of inspectSlice.split(/\r?\n/)) {
+      if (!line) continue;
+      if (/antigravity-relay|local_proxy/i.test(line)) continue;
+      if (
+        /SetCloudCodeURL[^\r\n]*https:\/\/(?:daily-|autopush-)?cloudcode-pa\.googleapis\.com/i.test(line) ||
+        /\[AuthProvider\]\s*(?:SetProjectID|SetUserTier|RefreshToken|OnAuthStateChanged)/i.test(line) ||
+        /https:\/\/(?:daily-|autopush-)?cloudcode-pa\.googleapis\.com/i.test(line)
+      ) {
+        return true;
+      }
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+function parseRetryAfterMs(headers, fallbackMs) {
+  const raw = String(headers?.["retry-after"] || headers?.["Retry-After"] || "").trim();
+  if (!raw) return fallbackMs;
+  const secs = Number(raw);
+  if (Number.isFinite(secs) && secs >= 0) {
+    return Math.max(500, Math.min(6000, Math.round(secs * 1000)));
+  }
+  const ts = Date.parse(raw);
+  if (Number.isFinite(ts)) {
+    const delta = ts - Date.now();
+    if (delta > 0) return Math.max(500, Math.min(6000, delta));
+  }
+  return fallbackMs;
+}
+
+export async function proxyCloudCodeRequest(req, res, rawBodyBuf, opts = null) {
   const reqUrl = req.url || "";
   if (reqUrl === "/__agy_proxy_ping" || reqUrl.startsWith("/__agy_proxy_ping?")) {
     const ctx = resolveCurrentInstanceContext();
@@ -156,8 +221,15 @@ export async function proxyCloudCodeRequest(req, res, rawBodyBuf) {
     );
     return;
   }
-  const cfg = readRelayConfig();
+  const cfg = (opts && opts.cfgOverride) ? opts.cfgOverride : readRelayConfig();
   normalizeAccountChannels(cfg);
+  const autoRetryEnabled = cfg.routing?.autoRetryOnTransientError !== false;
+  const upstreamRequestFn = (opts && typeof opts.requestFn === "function")
+    ? opts.requestFn
+    : (globalThis.__agyCloudCodeRequestFn || https.request);
+  const backoffScale = (opts && Number.isFinite(opts.backoffScale) && opts.backoffScale > 0)
+    ? Number(opts.backoffScale)
+    : 1;
   const ctx = resolveCurrentInstanceContext();
   const instMeta = getInstanceMeta(cfg, ctx);
   const isGenerateEndpoint = /^\/v1internal:(streamGenerateContent|generateContent|countTokens)\b/i.test(reqUrl);
@@ -462,6 +534,37 @@ export async function proxyCloudCodeRequest(req, res, rawBodyBuf) {
 
   const reqStartAt = Date.now();
   const isStreamOrGenerate = /^\/v1internal:(streamGenerateContent|generateContent)\b/i.test(reqUrl);
+  const NETWORK_BACKOFF_MS = [800, 1800, 3200];
+  const SERVER_5XX_BACKOFF_MS = [1000, 2200, 4000];
+  const RATE_LIMIT_429_BACKOFF_MS = [1500, 3000];
+  let networkRetryCount = 0;
+  let server5xxRetryCount = 0;
+  let rateLimit429BackoffCount = 0;
+  let clientAborted = false;
+  const markClientAborted = () => {
+    if (!res.writableEnded) clientAborted = true;
+  };
+  req.on("aborted", markClientAborted);
+  res.on("close", markClientAborted);
+  const sleepAbortable = (ms) => new Promise((done) => {
+    const scaledMs = Math.max(5, Math.round(ms * backoffScale));
+    if (clientAborted || res.writableEnded) return done(false);
+    const timer = setTimeout(() => {
+      cleanup();
+      done(!clientAborted && !res.writableEnded);
+    }, scaledMs);
+    const onAbort = () => {
+      clearTimeout(timer);
+      cleanup();
+      done(false);
+    };
+    const cleanup = () => {
+      req.off("aborted", onAbort);
+      res.off("close", onAbort);
+    };
+    req.once("aborted", onAbort);
+    res.once("close", onAbort);
+  });
 
   const executeUpstreamAttempt = async (attemptIdx) => {
     const { outHeaders, outBodyBuf, routedTargetAcc, targetPool, targetHostname, tokenErrorAcc, tierExhaustedError } = await prepareAttemptPayload();
@@ -505,13 +608,14 @@ export async function proxyCloudCodeRequest(req, res, rawBodyBuf) {
     const proxyCtx = await createProxiedHttpsAgent(targetHostname, 443, { timeoutMs: 6000 });
     return new Promise((rawResolve) => {
       let settled = false;
+      let attemptSettled = false;
       const resolve = () => {
         if (settled) return;
         settled = true;
         proxyCtx.cleanup();
         rawResolve();
       };
-      const upReq = https.request(
+      const upReq = upstreamRequestFn(
         {
           hostname: targetHostname,
           port: 443,
@@ -521,7 +625,38 @@ export async function proxyCloudCodeRequest(req, res, rawBodyBuf) {
           headers: outHeaders,
           timeout: 120000
         },
-        (upRes) => {
+        async (upRes) => {
+          if (attemptSettled) {
+            upRes.resume();
+            return;
+          }
+          const isTransient5xx =
+            upRes.statusCode === 500 ||
+            upRes.statusCode === 502 ||
+            upRes.statusCode === 503 ||
+            upRes.statusCode === 504;
+          if (
+            autoRetryEnabled &&
+            !res.headersSent &&
+            !clientAborted &&
+            isTransient5xx &&
+            server5xxRetryCount < SERVER_5XX_BACKOFF_MS.length
+          ) {
+            attemptSettled = true;
+            upRes.resume();
+            const delayMs = SERVER_5XX_BACKOFF_MS[server5xxRetryCount++];
+            const canContinue = await sleepAbortable(delayMs);
+            if (canContinue) {
+              executeUpstreamAttempt(attemptIdx).then(resolve);
+              return;
+            }
+            if (!res.headersSent && !res.writableEnded) {
+              res.writeHead(upRes.statusCode || 502, { "Content-Type": "application/json" });
+              res.end(JSON.stringify({ error: { code: upRes.statusCode || 502, message: `Upstream HTTP ${upRes.statusCode} after client abort` } }));
+            }
+            resolve();
+            return;
+          }
           const retryFamily = routingFamily || baseFamily;
           const isHelperNotFoundRetry = Boolean(isInternalHelperModel && upRes.statusCode === 404);
           const isRetryableStatus =
@@ -620,6 +755,30 @@ export async function proxyCloudCodeRequest(req, res, rawBodyBuf) {
               executeUpstreamAttempt(attemptIdx + 1).then(resolve);
               return;
             }
+          }
+
+          if (
+            autoRetryEnabled &&
+            !res.headersSent &&
+            !clientAborted &&
+            upRes.statusCode === 429 &&
+            rateLimit429BackoffCount < RATE_LIMIT_429_BACKOFF_MS.length
+          ) {
+            attemptSettled = true;
+            upRes.resume();
+            const delayMs = parseRetryAfterMs(upRes.headers, RATE_LIMIT_429_BACKOFF_MS[rateLimit429BackoffCount++]);
+            const canContinue = await sleepAbortable(delayMs);
+            if (canContinue) {
+              excludedIds.clear();
+              executeUpstreamAttempt(0).then(resolve);
+              return;
+            }
+            if (!res.headersSent && !res.writableEnded) {
+              res.writeHead(429, { "Content-Type": "application/json" });
+              res.end(JSON.stringify({ error: { code: 429, message: "Upstream 429 rate limit after client abort" } }));
+            }
+            resolve();
+            return;
           }
 
           if (isLoadCodeAssistEndpoint && upRes.statusCode === 200) {
@@ -839,7 +998,22 @@ export async function proxyCloudCodeRequest(req, res, rawBodyBuf) {
           });
         }
       );
-      upReq.on("error", (err) => {
+      upReq.on("error", async (err) => {
+        if (attemptSettled) return;
+        attemptSettled = true;
+        if (
+          autoRetryEnabled &&
+          !res.headersSent &&
+          !clientAborted &&
+          networkRetryCount < NETWORK_BACKOFF_MS.length
+        ) {
+          const delayMs = NETWORK_BACKOFF_MS[networkRetryCount++];
+          const canContinue = await sleepAbortable(delayMs);
+          if (canContinue) {
+            executeUpstreamAttempt(attemptIdx).then(resolve);
+            return;
+          }
+        }
         if (!res.headersSent) {
           res.writeHead(502, { "Content-Type": "application/json" });
           res.end(JSON.stringify({ error: err.message }));
@@ -848,8 +1022,23 @@ export async function proxyCloudCodeRequest(req, res, rawBodyBuf) {
         }
         resolve();
       });
-      upReq.on("timeout", () => {
+      upReq.on("timeout", async () => {
+        if (attemptSettled) return;
+        attemptSettled = true;
         upReq.destroy();
+        if (
+          autoRetryEnabled &&
+          !res.headersSent &&
+          !clientAborted &&
+          networkRetryCount < NETWORK_BACKOFF_MS.length
+        ) {
+          const delayMs = NETWORK_BACKOFF_MS[networkRetryCount++];
+          const canContinue = await sleepAbortable(delayMs);
+          if (canContinue) {
+            executeUpstreamAttempt(attemptIdx).then(resolve);
+            return;
+          }
+        }
         if (!res.headersSent) {
           res.writeHead(504, { "Content-Type": "application/json" });
           res.end(JSON.stringify({ error: "Upstream CloudCode timeout" }));
@@ -865,7 +1054,12 @@ export async function proxyCloudCodeRequest(req, res, rawBodyBuf) {
     });
   };
 
-  await executeUpstreamAttempt(0);
+  try {
+    await executeUpstreamAttempt(0);
+  } finally {
+    req.off("aborted", markClientAborted);
+    res.off("close", markClientAborted);
+  }
 }
 
 const CLOUDCODE_PROXY_CANDIDATE_PORTS = [8091, 8092, 8093, 8094, 8095, 8096, 8097, 8098, 8099, 0];
@@ -956,10 +1150,11 @@ function persistAndSyncProxyUrl(proxyUrl) {
     }
     const ls = discoverLanguageServer(false);
     const syncedAgo = Date.now() - Number(instMeta.cloudCodeProxySyncedAt || 0);
+    const driftedToDirect = isLocalProxy && hasLsDriftedToDirectCloudCodeUrl(ctx.lsLogFile, effectiveUrl);
     const shouldCallRpc = Boolean(
       ls &&
       (isLocalProxy || (prevMode === "local_proxy" && prevPid === ls.pid)) &&
-      (changed || prevPid !== ls.pid || prevUrl !== desiredUrl || syncedAgo < 0 || syncedAgo > 300000)
+      (changed || prevPid !== ls.pid || prevUrl !== desiredUrl || driftedToDirect || syncedAgo < 0 || syncedAgo > 120000)
     );
     if (shouldCallRpc) {
       const nowSyncAt = Date.now();
@@ -1037,6 +1232,33 @@ export function ensureCloudCodeProxyServer() {
   return globalThis.__agyCloudCodeProxyServer || null;
 }
 
+export function startCloudCodeUrlDriftWatchdog() {
+  if (globalThis.__agyCloudCodeDriftWatchdogStarted) return;
+  globalThis.__agyCloudCodeDriftWatchdogStarted = true;
+  let lastSize = -1;
+  let lastMtimeMs = -1;
+  const timer = setInterval(() => {
+    try {
+      const ctx = resolveCurrentInstanceContext();
+      if (!ctx?.lsLogFile || !fs.existsSync(ctx.lsLogFile)) return;
+      const st = fs.statSync(ctx.lsLogFile);
+      if (st.size === lastSize && st.mtimeMs === lastMtimeMs) return;
+      lastSize = st.size;
+      lastMtimeMs = st.mtimeMs;
+      const cfg = readRelayConfig();
+      const instMeta = getInstanceMeta(cfg, ctx);
+      const isLiveGcp = Boolean(instMeta.lastAppliedGcpProject || (!ctx.isIsolatedInstance && cfg.__meta__?.lastAppliedGcpProject));
+      const hasPersonalRouting = hasActivePersonalRoutingConfig(cfg);
+      if (isLiveGcp || !hasPersonalRouting) return;
+      const proxyUrl = getActiveCloudCodeProxyUrl(cfg);
+      if (proxyUrl && hasLsDriftedToDirectCloudCodeUrl(ctx.lsLogFile, proxyUrl)) {
+        persistAndSyncProxyUrl(proxyUrl);
+      }
+    } catch {}
+  }, 3000);
+  if (typeof timer.unref === "function") timer.unref();
+}
+
 function tryLaunchCloudCodeProxyOnStartup() {
   const isSidecarDaemon =
     Boolean(process.env.ANTIGRAVITY_SIDECAR_WEB_PORT) ||
@@ -1044,6 +1266,7 @@ function tryLaunchCloudCodeProxyOnStartup() {
     process.argv.some((a) => /main\.mjs$/i.test(String(a)));
   if (isSidecarDaemon) {
     ensureCloudCodeProxyServer();
+    startCloudCodeUrlDriftWatchdog();
   }
 }
 

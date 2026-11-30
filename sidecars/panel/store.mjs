@@ -439,6 +439,7 @@ function createDefaultConfig() {
     gcpProjects: [],
     routing: {
       autoRelayOnLowQuota: true,
+      autoRetryOnTransientError: true,
       lowQuotaThresholdPct: 5,
       personalQuotaPool: "prod",
       models: {},
@@ -508,6 +509,7 @@ function ensureConfigDefaults(cfg) {
   if (!Array.isArray(cfg.gcpProjects)) cfg.gcpProjects = [];
   if (!cfg.routing || typeof cfg.routing !== "object") cfg.routing = {};
   if (cfg.routing.autoRelayOnLowQuota === undefined) cfg.routing.autoRelayOnLowQuota = true;
+  if (cfg.routing.autoRetryOnTransientError === undefined) cfg.routing.autoRetryOnTransientError = true;
   if (!cfg.routing.lowQuotaThresholdPct) cfg.routing.lowQuotaThresholdPct = 5;
   if (cfg.routing.personalQuotaPool !== "daily" && cfg.routing.personalQuotaPool !== "prod") {
     cfg.routing.personalQuotaPool = "prod";
