@@ -107,6 +107,8 @@ export {
 };
 
 const probeDiagnosticByChannel = new Map();
+const inFlightProbeByChannel = new Map();
+const consecutiveNetErrByChannel = new Map();
 
 export function getLastProbeDiagnostic(channelId) {
   return probeDiagnosticByChannel.get(String(channelId || "").trim()) || null;
@@ -137,7 +139,22 @@ function persistRefreshedPersonalTokens(cfg, acc, baseToken, isGcp) {
   writeRelayConfig(cfg);
 }
 
-export async function probeChannelQuotaSnapshot(channelId) {
+export function probeChannelQuotaSnapshot(channelId, opts = null) {
+  const cleanCid = String(channelId || "").trim();
+  if (!cleanCid) return Promise.resolve(null);
+  if (!opts?.bypassInFlight && inFlightProbeByChannel.has(cleanCid)) {
+    return inFlightProbeByChannel.get(cleanCid);
+  }
+  const taskPromise = runProbeChannelQuotaSnapshot(cleanCid, opts).finally(() => {
+    if (inFlightProbeByChannel.get(cleanCid) === taskPromise) {
+      inFlightProbeByChannel.delete(cleanCid);
+    }
+  });
+  inFlightProbeByChannel.set(cleanCid, taskPromise);
+  return taskPromise;
+}
+
+async function runProbeChannelQuotaSnapshot(channelId, opts = null) {
   const cfg = readRelayConfig();
   normalizeAccountChannels(cfg);
   const acc = cfg.accounts?.[channelId];
@@ -621,6 +638,7 @@ export async function probeChannelQuotaSnapshot(channelId) {
         delete acc.lastProbeError;
         delete acc.routeBlockedUntil;
         delete acc.routeBlockedReason;
+        consecutiveNetErrByChannel.delete(acc.id);
         if (chosenPrimary.tierCode && chosenPrimary.tierCode !== "Unknown") {
           acc.tierCode = chosenPrimary.tierCode;
           acc.tierName = chosenPrimary.tierName || acc.tierName;
@@ -659,6 +677,7 @@ export async function probeChannelQuotaSnapshot(channelId) {
         delete acc.lastProbeError;
         delete acc.routeBlockedUntil;
         delete acc.routeBlockedReason;
+        consecutiveNetErrByChannel.delete(acc.id);
         persistRefreshedPersonalTokens(cfg, acc, baseToken, true);
         diag.ok = true;
         probeDiagnosticByChannel.set(acc.id, diag);
@@ -698,33 +717,51 @@ export async function probeChannelQuotaSnapshot(channelId) {
     const mergedCategory = mergedValidationUrl && primaryErr.category === "upstream_error"
       ? "validation_required"
       : (primaryErr.category || "upstream_error");
-    acc.lastProbeError = {
-      at: Date.now(),
-      status: Number(primaryErr.status || 0),
-      apiStatus: primaryErr.apiStatus || "",
-      reason: mergedReason,
-      category: mergedCategory,
-      endpoint: primaryErr.endpoint || "",
-      message: primaryErr.message,
-      detailMessage: mergedDetail,
-      validationUrl: mergedValidationUrl,
-      helpLinks: mergedLinks.slice(0, 4)
-    };
-    if (mergedCategory === "license_3501") {
-      acc.routeBlockedUntil = Date.now() + 600000;
-      acc.routeBlockedReason = "HTTP 403 (#3501)";
-    } else if (mergedCategory === "validation_required") {
-      acc.routeBlockedUntil = Date.now() + 600000;
-      acc.routeBlockedReason = "HTTP 403 (VALIDATION_REQUIRED)";
+    const nextNetErrCount = isTransientNetErr ? ((consecutiveNetErrByChannel.get(acc.id) || 0) + 1) : 0;
+    if (isTransientNetErr) {
+      consecutiveNetErrByChannel.set(acc.id, nextNetErrCount);
+    } else {
+      consecutiveNetErrByChannel.delete(acc.id);
     }
-    if (sawAuthExpired && !sawValidToken) {
-      acc.authExpired = true;
+    const hasValidCached = Boolean(
+      (Array.isArray(acc.cachedQuota?.quotaGroups) && acc.cachedQuota.quotaGroups.length > 0) ||
+      (Array.isArray(acc.cachedQuota?.availableModels) && acc.cachedQuota.availableModels.length > 0)
+    );
+    const suppressSingleBackgroundNetErr = Boolean(
+      opts?.background === true &&
+      isTransientNetErr &&
+      hasValidCached &&
+      nextNetErrCount < 2
+    );
+    if (!suppressSingleBackgroundNetErr) {
+      acc.lastProbeError = {
+        at: Date.now(),
+        status: Number(primaryErr.status || 0),
+        apiStatus: primaryErr.apiStatus || "",
+        reason: mergedReason,
+        category: mergedCategory,
+        endpoint: primaryErr.endpoint || "",
+        message: primaryErr.message,
+        detailMessage: mergedDetail,
+        validationUrl: mergedValidationUrl,
+        helpLinks: mergedLinks.slice(0, 4)
+      };
+      if (mergedCategory === "license_3501") {
+        acc.routeBlockedUntil = Date.now() + 600000;
+        acc.routeBlockedReason = "HTTP 403 (#3501)";
+      } else if (mergedCategory === "validation_required") {
+        acc.routeBlockedUntil = Date.now() + 600000;
+        acc.routeBlockedReason = "HTTP 403 (VALIDATION_REQUIRED)";
+      }
+      if (sawAuthExpired && !sawValidToken) {
+        acc.authExpired = true;
+      }
+      if (!isGcp && !acc.tierConfirmed && !acc.cachedQuota?.probedVia && !lastAttempt.tierSourceConfirmed) {
+        acc.tierCode = "Unknown";
+        acc.tierName = "Unknown";
+      }
+      writeRelayConfig(cfg);
     }
-    if (!isGcp && !acc.tierConfirmed && !acc.cachedQuota?.probedVia && !lastAttempt.tierSourceConfirmed) {
-      acc.tierCode = "Unknown";
-      acc.tierName = "Unknown";
-    }
-    writeRelayConfig(cfg);
   } else if (sawAuthExpired && !sawValidToken) {
     acc.authExpired = true;
     if (!isGcp && !acc.tierConfirmed && !acc.cachedQuota?.probedVia) {
@@ -775,7 +812,7 @@ export async function probeChannelQuotaSnapshot(channelId) {
   return acc.cachedQuota || null;
 }
 
-export async function probeAllChannelsQuotaSnapshot() {
+export async function probeAllChannelsQuotaSnapshot(opts = null) {
   const cfg0 = readRelayConfig();
   normalizeAccountChannels(cfg0);
   if (cfg0.__meta__?.probeDebug) {
@@ -792,7 +829,7 @@ export async function probeAllChannelsQuotaSnapshot() {
       cursor += 1;
       const cid = channelIds[idx];
       try {
-        results[cid] = await probeChannelQuotaSnapshot(cid);
+        results[cid] = await probeChannelQuotaSnapshot(cid, opts);
       } catch (err) {
         results[cid] = { error: err?.message || "probe_failed" };
       }

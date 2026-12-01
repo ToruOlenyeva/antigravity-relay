@@ -1122,7 +1122,7 @@ try {
 lsBridge.fetchLiveSystemSnapshot(false)
   .then(async (snap) => {
     broadcastSnapshot(snap);
-    await lsBridge.probeAllChannelsQuotaSnapshot().catch(() => {});
+    await lsBridge.probeAllChannelsQuotaSnapshot({ background: true }).catch(() => {});
     const updatedSnap = await lsBridge.fetchLiveSystemSnapshot(false);
     broadcastSnapshot(updatedSnap);
   })

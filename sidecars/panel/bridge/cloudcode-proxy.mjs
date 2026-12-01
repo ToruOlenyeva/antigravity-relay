@@ -257,6 +257,30 @@ function parseRetryAfterMs(headers, fallbackMs) {
   return fallbackMs;
 }
 
+const postStreamProbeTimerByChannel = new Map();
+const postStreamLastProbeAtByChannel = new Map();
+
+function schedulePostStreamBackgroundQuotaProbe(channelId) {
+  const cid = String(channelId || "").trim();
+  if (!cid) return;
+  const prevTimer = postStreamProbeTimerByChannel.get(cid);
+  if (prevTimer) clearTimeout(prevTimer);
+  const lastAt = Number(postStreamLastProbeAtByChannel.get(cid) || 0);
+  const delayMs = Math.max(2500, lastAt + 15000 - Date.now());
+  const timer = setTimeout(async () => {
+    postStreamProbeTimerByChannel.delete(cid);
+    postStreamLastProbeAtByChannel.set(cid, Date.now());
+    try {
+      await probeChannelQuotaSnapshot(cid, { background: true });
+      if (typeof globalThis.__agyBroadcastLatestSnapshot === "function") {
+        await globalThis.__agyBroadcastLatestSnapshot();
+      }
+    } catch {}
+  }, delayMs);
+  if (typeof timer.unref === "function") timer.unref();
+  postStreamProbeTimerByChannel.set(cid, timer);
+}
+
 export async function proxyCloudCodeRequest(req, res, rawBodyBuf, opts = null) {
   const reqUrl = req.url || "";
   if (reqUrl === "/__agy_proxy_ping" || reqUrl.startsWith("/__agy_proxy_ping?")) {
@@ -1037,14 +1061,7 @@ export async function proxyCloudCodeRequest(req, res, rawBodyBuf, opts = null) {
             }
             try { res.end(); } catch {}
             if (routedTargetAcc?.id && isStreamOrGenerate) {
-              setTimeout(async () => {
-                try {
-                  await probeChannelQuotaSnapshot(routedTargetAcc.id);
-                  if (typeof globalThis.__agyBroadcastLatestSnapshot === "function") {
-                    await globalThis.__agyBroadcastLatestSnapshot();
-                  }
-                } catch {}
-              }, 2000);
+              schedulePostStreamBackgroundQuotaProbe(routedTargetAcc.id);
             }
             resolve();
           });

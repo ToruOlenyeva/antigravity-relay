@@ -1171,11 +1171,10 @@ export async function fetchLiveSystemSnapshot(forceWinCred = false, opts = {}) {
       forceWinCred ||
       detCached?.probedVia !== "cloudcode_http" ||
       !isValidPersonalSnapshot(detCached) ||
-      (detCachedPool && detCachedPool !== activePool) ||
-      !cfg.accounts[detectedChannelId].companionProjectId
+      (detCachedPool && detCachedPool !== activePool)
     );
     if (needsDetProbe) {
-      await probeChannelQuotaSnapshot(detectedChannelId).catch(() => {});
+      await probeChannelQuotaSnapshot(detectedChannelId, { background: !forceWinCred }).catch(() => {});
       const freshCfg = readRelayConfig();
       const freshAcc = freshCfg?.accounts?.[detectedChannelId];
       const probed = freshAcc?.cachedQuotaByPool?.[activePool] || freshAcc?.cachedQuota;
@@ -1320,9 +1319,9 @@ export async function fetchLiveSystemSnapshot(forceWinCred = false, opts = {}) {
       !skipPersonalProbe &&
       (forceWinCred ||
         !activeSnapValid ||
-        (!activeIsGcp && ((cachedPool && cachedPool !== activePool) || !cfg.accounts[activeChannelId].companionProjectId)))
+        (!activeIsGcp && cachedPool && cachedPool !== activePool))
     ) {
-      await probeChannelQuotaSnapshot(activeChannelId).catch(() => {});
+      await probeChannelQuotaSnapshot(activeChannelId, { background: !forceWinCred }).catch(() => {});
       const freshCfg = readRelayConfig();
       const freshActive = freshCfg?.accounts?.[activeChannelId];
       if (freshActive) {

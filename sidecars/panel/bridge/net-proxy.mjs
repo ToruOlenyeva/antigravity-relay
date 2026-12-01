@@ -241,6 +241,7 @@ async function connectSocks5Socket(parsedProxy, targetHost, targetPort) {
     s.once("connect", () => {
       s.off("error", onErr);
       s.on("error", noopSocketError);
+      try { s.setNoDelay(true); } catch {}
       resolve(s);
     });
   });
@@ -357,6 +358,7 @@ export function openProxyTunnelSocket(targetHost, targetPort, proxyUrl, { timeou
     function upgradeToTls(sock, headBuf = null) {
       rawSocket = sock;
       sock.on("error", noopSocketError);
+      try { sock.setNoDelay(true); } catch {}
       if (headBuf && headBuf.length > 0) {
         sock.unshift(headBuf);
       }
@@ -407,6 +409,7 @@ export function openProxyTunnelSocket(targetHost, targetPort, proxyUrl, { timeou
       port: Number(parsedProxy.port || (isHttpsProxy ? 443 : 80)),
       method: "CONNECT",
       path: connectAuthority,
+      agent: false,
       headers
     });
     connectReq.on("connect", (res, socket, head) => {
@@ -427,33 +430,54 @@ export function openProxyTunnelSocket(targetHost, targetPort, proxyUrl, { timeou
   });
 }
 
+function isProxyPortUnreachableError(err) {
+  const code = String(err?.code || "").toUpperCase();
+  return code === "ECONNREFUSED" || code === "ENOTFOUND" || code === "EHOSTUNREACH" || code === "ENETUNREACH";
+}
+
 export async function createProxiedHttpsAgent(targetHostname, targetPort = 443, { timeoutMs = 4500 } = {}) {
   const proxyUrl = await detectSystemHttpsProxy(targetHostname);
   if (!proxyUrl) {
     return { agent: null, proxyUrl: "", cleanup: () => {} };
   }
-  try {
-    const tlsSocket = await openProxyTunnelSocket(targetHostname, targetPort, proxyUrl, { timeoutMs });
-    if (!tlsSocket) {
-      return { agent: null, proxyUrl: "", cleanup: () => {} };
-    }
-    let consumed = false;
-    let cleaned = false;
-    const agent = new https.Agent({ keepAlive: false });
-    agent.createConnection = () => {
-      consumed = true;
-      return tlsSocket;
-    };
-    const cleanup = () => {
-      if (cleaned) return;
-      cleaned = true;
-      if (!consumed) {
-        try { tlsSocket.destroy(); } catch {}
+  let lastErr = null;
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    try {
+      const tlsSocket = await openProxyTunnelSocket(targetHostname, targetPort, proxyUrl, { timeoutMs });
+      if (!tlsSocket) {
+        return { agent: null, proxyUrl: "", cleanup: () => {} };
       }
-      try { agent.destroy(); } catch {}
-    };
-    return { agent, proxyUrl, cleanup };
-  } catch {
-    return { agent: null, proxyUrl: "", fallbackDirect: true, cleanup: () => {} };
+      let consumed = false;
+      let cleaned = false;
+      const agent = new https.Agent({ keepAlive: false });
+      agent.createConnection = () => {
+        consumed = true;
+        return tlsSocket;
+      };
+      const cleanup = () => {
+        if (cleaned) return;
+        cleaned = true;
+        if (!consumed) {
+          try { tlsSocket.destroy(); } catch {}
+        }
+        try { agent.destroy(); } catch {}
+      };
+      return { agent, proxyUrl, cleanup };
+    } catch (err) {
+      lastErr = err;
+      if (isProxyPortUnreachableError(err)) {
+        return { agent: null, proxyUrl: "", fallbackDirect: true, cleanup: () => {} };
+      }
+      if (attempt === 0) {
+        await new Promise((r) => setTimeout(r, 150));
+      }
+    }
   }
+  return {
+    agent: null,
+    proxyUrl,
+    proxyFailed: true,
+    error: String(lastErr?.message || "proxy_tunnel_failed"),
+    cleanup: () => {}
+  };
 }

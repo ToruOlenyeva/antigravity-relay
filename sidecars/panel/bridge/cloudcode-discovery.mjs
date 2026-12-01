@@ -65,6 +65,10 @@ export function getCloudCodeHostnameForPool(_pool = "daily", isGcp = false) {
 async function fetchCloudResourceJson(requestPath, accessToken, extraHeaders = {}) {
   if (!accessToken) return { status: 0, rawText: "", data: null };
   const proxyCtx = await createProxiedHttpsAgent("cloudresourcemanager.googleapis.com", 443, { timeoutMs: 3500 });
+  if (proxyCtx.proxyFailed) {
+    proxyCtx.cleanup();
+    return { status: -1, rawText: "", data: null };
+  }
   return new Promise((resolve) => {
     let settled = false;
     let hardTimer = null;
@@ -224,6 +228,10 @@ async function callCloudCodeApiOnce(endpointPath, accessToken, payloadObj = {}, 
   if (!accessToken) return { status: 0, data: null };
   const hostname = String(targetHostname || "").trim() || "cloudcode-pa.googleapis.com";
   const proxyCtx = await createProxiedHttpsAgent(hostname, 443, { timeoutMs: 6000 });
+  if (proxyCtx.proxyFailed) {
+    proxyCtx.cleanup();
+    return { status: -1, data: null, error: proxyCtx.error || "proxy_tunnel_failed" };
+  }
   return new Promise((resolve) => {
     const body = Buffer.from(JSON.stringify(payloadObj || {}), "utf8");
     let settled = false;
