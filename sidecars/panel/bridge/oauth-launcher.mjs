@@ -23,6 +23,7 @@ import {
   AGY_OAUTH_CLIENT_ID,
   AGY_OAUTH_CLIENT_SECRET,
   AGY_OAUTH_SCOPES,
+  AGY_GCP_OAUTH_SCOPES,
   AGY_AUTH_SUCCESS_URL,
   getOAuthClientForChannel,
   readWinCredToken,
@@ -1388,7 +1389,8 @@ export function startIsolatedOAuthFlow(optionsOrCallback = {}, maybeCallback = n
       authUrl.searchParams.set("client_id", oauthClient.clientId || AGY_OAUTH_CLIENT_ID);
       authUrl.searchParams.set("redirect_uri", redirectUri);
       authUrl.searchParams.set("response_type", "code");
-      authUrl.searchParams.set("scope", AGY_OAUTH_SCOPES.join(" "));
+      const oauthScopes = targetChannelType === "gcp" ? AGY_GCP_OAUTH_SCOPES : AGY_OAUTH_SCOPES;
+      authUrl.searchParams.set("scope", oauthScopes.join(" "));
       authUrl.searchParams.set("access_type", "offline");
       authUrl.searchParams.set("prompt", "consent");
       if (loginHint) {

@@ -436,7 +436,9 @@ function hasLsDriftedToDirectCloudCodeUrlForHook(expectedProxyUrl = "") {
       const hasLocalUrl = normalizedExpected
         ? line.includes(normalizedExpected)
         : /http:\/\/127\.0\.0\.1:809\d\b/i.test(line);
-      if (hasSetUrl && hasLocalUrl) {
+      const isSetCloudCodeRpc = /procedure="[^"]*SetCloudCodeURL"/i.test(line);
+      const isLocalProxyTraffic = /URL:\s*http:\/\/127\.0\.0\.1:809\d\/v1internal:/i.test(line);
+      if ((hasSetUrl && hasLocalUrl) || isSetCloudCodeRpc || isLocalProxyTraffic) {
         lastLocalMountIdx = offset + line.length;
       }
       offset += line.length + 1;

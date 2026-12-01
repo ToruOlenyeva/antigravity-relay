@@ -252,6 +252,8 @@ const I18N = {
     gcpScanBtnScanning: "扫描中...",
     gcpScanningHint: "正在扫描该 Google 账号下可用的 GCP 项目...",
     gcpScanSingleBadge: "已自动选中扫描到的唯一 GCP 项目：",
+    gcpScanAuthRequiredHint: "该邮箱当前仅存有个人版授权（未开通原生 GCP 项目列表接口），点击右侧按钮以原生 GCP 客户端授权后即可自动扫出全部项目。",
+    btnAuthorizeGcpScan: "授权 GCP 并扫描",
     gcpScanScopeHint: "当前凭据未包含 GCP 项目读取权限，请先通过「浏览器登录新账号 -> GCP 通道」重新授权。"
   },
   en: {
@@ -508,6 +510,8 @@ const I18N = {
     gcpScanBtnShort: "Scan",
     gcpScanningHint: "Scanning active GCP projects under this Google account...",
     gcpScanSingleBadge: "Auto-selected discovered GCP project: ",
+    gcpScanAuthRequiredHint: "This account only has a personal consumer token (CRM API disabled on consumer client). Authorize once with the native GCP client to list all projects.",
+    btnAuthorizeGcpScan: "Authorize GCP & Scan",
     gcpScanScopeHint: "Current token lacks GCP project list scope. Re-authorize via Browser Login -> GCP Channel."
   }
 };

@@ -156,10 +156,22 @@ async function fetchCloudResourceProjects(accessToken, quotaProjectId = "") {
 async function fetchCloudResourceV3Projects(accessToken) {
   const list = [];
   let pageToken = "";
+  let firstStatus = 200;
+  let firstReason = "";
   for (let page = 0; page < 3; page += 1) {
     const qs = pageToken ? `&pageToken=${encodeURIComponent(pageToken)}` : "";
-    const resp = await fetchCloudResourceJson(`/v3/projects:search?pageSize=100${qs}`, accessToken);
-    if (resp.status !== 200 || !resp.data) break;
+    const resp = await fetchCloudResourceJson(`/v3/projects:search?query=state%3AACTIVE&pageSize=100${qs}`, accessToken);
+    if (resp.status !== 200 || !resp.data) {
+      if (page === 0) {
+        firstStatus = resp.status;
+        if (resp.status === 403) {
+          firstReason = /ACCESS_TOKEN_SCOPE_INSUFFICIENT/i.test(resp.rawText)
+            ? "scope_insufficient"
+            : "gcp_oauth_required";
+        }
+      }
+      break;
+    }
     for (const p of (resp.data.projects || [])) {
       if (p && p.projectId && (!p.state || p.state === "ACTIVE") && !isInternalConsumerPoolProject(p.projectId)) {
         list.push({
@@ -171,7 +183,11 @@ async function fetchCloudResourceV3Projects(accessToken) {
     pageToken = String(resp.data?.nextPageToken || "").trim();
     if (!pageToken) break;
   }
-  return list;
+  return {
+    projects: list,
+    status: list.length > 0 ? 200 : firstStatus,
+    reason: list.length > 0 ? "" : firstReason
+  };
 }
 
 function readLocalGcloudProjectsForEmail(email) {
@@ -317,7 +333,8 @@ export async function discoverGcpProjectsForAccount(targetEmail = "") {
 
   if (refreshToken && !tokenStillFresh) {
     try {
-      const refreshed = await refreshOAuthAccessToken(refreshToken);
+      const preferClientType = storedToken.auth_method === "gcp" ? "gcp" : "";
+      const refreshed = await refreshOAuthAccessToken(refreshToken, preferClientType);
       if (refreshed && refreshed.access_token) {
         accessToken = refreshed.access_token;
         storedToken.token.access_token = accessToken;
@@ -341,9 +358,9 @@ export async function discoverGcpProjectsForAccount(targetEmail = "") {
     return Array.from(map.values());
   };
 
-  let [crmV1Res, crmV3List, ccProjects] = await Promise.all([
-    fetchCloudResourceProjects(accessToken),
+  let [crmV3Res, crmV1Res, ccProjects] = await Promise.all([
     fetchCloudResourceV3Projects(accessToken),
+    fetchCloudResourceProjects(accessToken),
     fetchCloudCodeCompanionProject(accessToken)
   ]);
 
@@ -360,7 +377,7 @@ export async function discoverGcpProjectsForAccount(targetEmail = "") {
     }
   }
   const gcloudProjects = readLocalGcloudProjectsForEmail(email);
-  const projects = mergeDiscovered(crmV1Res.projects, crmV3List, ccProjects, gcloudProjects);
+  const projects = mergeDiscovered(crmV3Res.projects, crmV1Res.projects, ccProjects, gcloudProjects);
 
   for (const existingAcc of Object.values(cfg.accounts || {})) {
     if (existingAcc.email === email && existingAcc.gcpProjectId && !isInternalConsumerPoolProject(existingAcc.gcpProjectId)) {
@@ -376,7 +393,7 @@ export async function discoverGcpProjectsForAccount(targetEmail = "") {
   return {
     email,
     discovered: projects,
-    reason: projects.length === 0 ? (crmV1Res.reason || "") : ""
+    reason: projects.length === 0 ? (crmV3Res.reason || crmV1Res.reason || "") : ""
   };
 }
 

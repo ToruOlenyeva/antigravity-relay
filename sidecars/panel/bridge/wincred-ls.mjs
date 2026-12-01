@@ -25,9 +25,23 @@ import { createProxiedHttpsAgent } from "./net-proxy.mjs";
 
 export const DEFAULT_AGY_OAUTH_CLIENTS = [];
 
-export function getOAuthClientForChannel() {
+export function getOAuthClientForChannel(channelType = "personal") {
   const clients = loadOAuthClients();
-  return clients[0] || { clientId: "", clientSecret: "" };
+  const loginClients = clients.filter((c) => c && c.clientId && !/^1098991175725-/i.test(c.clientId));
+  const pool = loginClients.length > 0 ? loginClients : clients;
+  if (channelType === "gcp") {
+    return (
+      pool.find((c) => /^884354919052-/i.test(c.clientId)) ||
+      pool.find((c) => !/^1071006060591-/i.test(c.clientId)) ||
+      pool[0] ||
+      { clientId: "", clientSecret: "" }
+    );
+  }
+  return (
+    pool.find((c) => /^1071006060591-/i.test(c.clientId)) ||
+    pool[0] ||
+    { clientId: "", clientSecret: "" }
+  );
 }
 
 export function loadOAuthClients() {
@@ -56,6 +70,11 @@ export const AGY_OAUTH_CLIENT_ID = AGY_OAUTH_CLIENTS[0]?.clientId || "";
 export const AGY_OAUTH_CLIENT_SECRET = AGY_OAUTH_CLIENTS[0]?.clientSecret || "";
 export const AGY_OAUTH_SCOPES = [
   "openid", "email", "profile", "https://www.googleapis.com/auth/aicode", "https://www.googleapis.com/auth/cclog",
+  "https://www.googleapis.com/auth/cloud-platform", "https://www.googleapis.com/auth/experimentsandconfigs",
+  "https://www.googleapis.com/auth/userinfo.email", "https://www.googleapis.com/auth/userinfo.profile"
+];
+export const AGY_GCP_OAUTH_SCOPES = [
+  "openid", "email", "profile", "https://www.googleapis.com/auth/cclog",
   "https://www.googleapis.com/auth/cloud-platform", "https://www.googleapis.com/auth/experimentsandconfigs",
   "https://www.googleapis.com/auth/userinfo.email", "https://www.googleapis.com/auth/userinfo.profile"
 ];
@@ -1704,7 +1723,7 @@ async function refreshOAuthAccessTokenWithClient(refreshToken, clientId, clientS
   });
 }
 
-export async function refreshOAuthAccessToken(refreshToken) {
+export async function refreshOAuthAccessToken(refreshToken, preferChannelType = "") {
   if (!refreshToken) throw new Error("Missing refresh_token");
   let lastErr = null;
   let clients = loadOAuthClients();
@@ -1715,7 +1734,18 @@ export async function refreshOAuthAccessToken(refreshToken) {
   if (clients.length === 0) {
     throw new Error("No OAuth client found in local Antigravity binary");
   }
-  for (const c of clients) {
+  const loginClients = clients.filter((c) => c && c.clientId && !/^1098991175725-/i.test(c.clientId));
+  const pool = loginClients.length > 0 ? loginClients : clients;
+  const ordered = [];
+  const pushUnique = (c) => {
+    if (!c || !c.clientId || !c.clientSecret) return;
+    if (!ordered.some((x) => x.clientId === c.clientId)) ordered.push(c);
+  };
+  if (preferChannelType === "gcp" || preferChannelType === "personal") {
+    pushUnique(getOAuthClientForChannel(preferChannelType));
+  }
+  for (const c of pool) pushUnique(c);
+  for (const c of ordered) {
     try {
       return await refreshOAuthAccessTokenWithClient(refreshToken, c.clientId, c.clientSecret);
     } catch (err) {

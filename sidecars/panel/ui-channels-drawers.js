@@ -587,10 +587,39 @@ function renderAddGcpDrawer() {
     scannedRow.appendChild(scannedDropdown);
     drawer.appendChild(scannedRow);
   } else if (addGcpDraft.scanMessage) {
-    const msgHint = document.createElement("div");
-    msgHint.className = "gcp-scan-hint warn";
-    msgHint.textContent = addGcpDraft.scanMessage;
-    drawer.appendChild(msgHint);
+    const canAuthorizeGcp =
+      addGcpDraft.scanReason === "gcp_oauth_required" || addGcpDraft.scanReason === "scope_insufficient";
+    if (canAuthorizeGcp && typeof startIsolatedBrowserLogin === "function") {
+      const msgRow = document.createElement("div");
+      msgRow.className = "gcp-scan-hint warn";
+      msgRow.style.display = "flex";
+      msgRow.style.alignItems = "center";
+      msgRow.style.justifyContent = "space-between";
+      msgRow.style.gap = "8px";
+      const msgText = document.createElement("span");
+      msgText.textContent = addGcpDraft.scanMessage;
+      msgText.style.flex = "1";
+      msgRow.appendChild(msgText);
+      const authBtn = document.createElement("button");
+      authBtn.className = "small";
+      authBtn.textContent = t.btnAuthorizeGcpScan || "授权 GCP 并扫描";
+      authBtn.style.flexShrink = "0";
+      authBtn.onclick = () => {
+        startIsolatedBrowserLogin({
+          channelType: "gcp",
+          loginHint: addGcpDraft.email,
+          gcpBillingMode: addGcpDraft.gcpBillingMode,
+          gcpLocation: addGcpDraft.gcpLocation
+        });
+      };
+      msgRow.appendChild(authBtn);
+      drawer.appendChild(msgRow);
+    } else {
+      const msgHint = document.createElement("div");
+      msgHint.className = "gcp-scan-hint warn";
+      msgHint.textContent = addGcpDraft.scanMessage;
+      drawer.appendChild(msgHint);
+    }
   }
 
   // 输入云项目编号 + 确认添加

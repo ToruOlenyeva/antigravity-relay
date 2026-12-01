@@ -44,7 +44,8 @@ let addGcpDraft = {
   projectId: "",
   scannedProjects: [],
   isScanning: false,
-  scanMessage: ""
+  scanMessage: "",
+  scanReason: ""
 };
 const autoScannedGcpEmails = new Set();
 
@@ -289,6 +290,7 @@ function applyIncomingSnapshot(nextSnap, opts = {}) {
         addGcpDraft.scannedProjects = [];
         addGcpDraft.projectId = "";
         addGcpDraft.scanMessage = "";
+        addGcpDraft.scanReason = "";
         autoScannedGcpEmails.add(prevOAuthEvent.email.toLowerCase());
       }
     }
@@ -354,6 +356,7 @@ async function handleDiscoverGcpProjects(targetEmail = "", opts = {}) {
   const t = I18N[currentLang];
   addGcpDraft.isScanning = true;
   addGcpDraft.scanMessage = "";
+  addGcpDraft.scanReason = "";
   renderAddGcpDrawer();
   try {
     const res = await fetch("/api/discover-gcp-projects", {
@@ -368,6 +371,7 @@ async function handleDiscoverGcpProjects(targetEmail = "", opts = {}) {
       addGcpDraft.scannedProjects = list;
       addGcpDraft.projectId = list[0].projectId || "";
       addGcpDraft.scanMessage = "";
+      addGcpDraft.scanReason = "";
       if (!silent) showToast(`${t.toastGcpSingleFilled}${addGcpDraft.projectId}`);
     } else if (list.length > 1) {
       addGcpDraft.scannedProjects = list;
@@ -375,15 +379,21 @@ async function handleDiscoverGcpProjects(targetEmail = "", opts = {}) {
         addGcpDraft.projectId = list[0].projectId || "";
       }
       addGcpDraft.scanMessage = "";
+      addGcpDraft.scanReason = "";
       if (!silent) showToast(`${t.toastGcpMultiFound}${list.length}`);
     } else {
       addGcpDraft.scannedProjects = [];
-      if (/^(aicode-consumers|rising-fact-|gen-lang-client-)/i.test(addGcpDraft.projectId || "")) {
+      if (/^(aicode-consumers|rising-fact-)/i.test(addGcpDraft.projectId || "")) {
         addGcpDraft.projectId = "";
       }
-      addGcpDraft.scanMessage = data.reason === "scope_insufficient"
-        ? (t.gcpScanScopeHint || t.toastGcpScopeRestricted)
-        : (t.toastGcpNoneFound || "");
+      addGcpDraft.scanReason = String(data.reason || "");
+      if (data.reason === "gcp_oauth_required") {
+        addGcpDraft.scanMessage = t.gcpScanAuthRequiredHint || t.gcpScanScopeHint || t.toastGcpNoneFound || "";
+      } else if (data.reason === "scope_insufficient") {
+        addGcpDraft.scanMessage = t.gcpScanScopeHint || t.toastGcpScopeRestricted || "";
+      } else {
+        addGcpDraft.scanMessage = t.toastGcpNoneFound || "";
+      }
       if (!silent && addGcpDraft.scanMessage) showToast(addGcpDraft.scanMessage);
     }
   } catch (e) {

@@ -1532,7 +1532,7 @@ export const KNOWN_COMPANION_PROJECTS_BY_EMAIL = {};
 export function isInternalConsumerPoolProject(projectId) {
   const pid = String(projectId || "").trim();
   if (!pid) return true;
-  return /^(aicode-consumers|rising-fact-[a-z0-9-]+|prime-signifier-[a-z0-9-]+|valuable-broker-[a-z0-9-]+|gen-lang-client-[a-z0-9-]+|cloud-ai-companion-[a-z0-9-]+)$/i.test(pid);
+  return /^(aicode-consumers|rising-fact-[a-z0-9-]+|prime-signifier-[a-z0-9-]+|valuable-broker-[a-z0-9-]+|cloud-ai-companion-[a-z0-9-]+)$/i.test(pid);
 }
 
 export function isDowngradedConsumerPoolProject(projectId) {
