@@ -681,11 +681,13 @@ export async function probeChannelQuotaSnapshot(channelId) {
   ].filter(Boolean);
   const primaryErr = errCandidates[0] || null;
   if (primaryErr?.message) {
+    const isTransientNetErr = primaryErr.category === "network_error";
     let mergedReason = primaryErr.reason || "";
     let mergedValidationUrl = primaryErr.validationUrl || "";
     let mergedDetail = primaryErr.detailMessage || "";
     const mergedLinks = [...(primaryErr.helpLinks || [])];
     for (const cand of errCandidates.slice(1)) {
+      if (isTransientNetErr && cand === lastAttempt.loadIneligibleInfo) continue;
       if (!mergedReason && cand.reason) mergedReason = cand.reason;
       if (!mergedValidationUrl && cand.validationUrl) mergedValidationUrl = cand.validationUrl;
       if (!mergedDetail && cand.detailMessage) mergedDetail = cand.detailMessage;
@@ -782,17 +784,20 @@ export async function probeAllChannelsQuotaSnapshot() {
   }
   const channelIds = Object.keys(cfg0.accounts || {});
   const results = {};
-  const settled = await Promise.allSettled(
-    channelIds.map(async (cid) => [cid, await probeChannelQuotaSnapshot(cid)])
-  );
-  for (let i = 0; i < settled.length; i++) {
-    const cid = channelIds[i];
-    const item = settled[i];
-    if (item.status === "fulfilled") {
-      results[cid] = item.value[1];
-    } else {
-      results[cid] = { error: item.reason?.message || "probe_failed" };
+  const concurrency = Math.min(2, Math.max(1, channelIds.length));
+  let cursor = 0;
+  const runWorker = async () => {
+    while (cursor < channelIds.length) {
+      const idx = cursor;
+      cursor += 1;
+      const cid = channelIds[idx];
+      try {
+        results[cid] = await probeChannelQuotaSnapshot(cid);
+      } catch (err) {
+        results[cid] = { error: err?.message || "probe_failed" };
+      }
     }
-  }
+  };
+  await Promise.all(Array.from({ length: concurrency }, () => runWorker()));
   return results;
 }

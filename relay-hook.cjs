@@ -408,6 +408,49 @@ function resolveHookLsLogFile() {
   return path.join(homeDir, ".config", "Antigravity", "logs", "language_server.log");
 }
 
+function isValidLocalProxyUrl(rawUrl) {
+  const m = /^http:\/\/127\.0\.0\.1:(\d{4,5})$/i.exec(String(rawUrl || "").trim());
+  if (!m) return false;
+  const port = Number(m[1]);
+  return Number.isInteger(port) && port >= 1024 && port <= 65535;
+}
+
+function pingLocalProxyAlive(proxyUrl, timeoutMs = 350) {
+  return new Promise((resolve) => {
+    const trimmed = String(proxyUrl || "").trim();
+    if (!isValidLocalProxyUrl(trimmed)) return resolve(false);
+    const port = Number(trimmed.slice(trimmed.lastIndexOf(":") + 1));
+    const req = http.request(
+      {
+        hostname: "127.0.0.1",
+        port,
+        path: "/__agy_proxy_ping",
+        method: "GET",
+        timeout: timeoutMs
+      },
+      (res) => {
+        const chunks = [];
+        res.on("data", (c) => chunks.push(c));
+        res.on("end", () => {
+          if (res.statusCode !== 200) return resolve(false);
+          try {
+            const data = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+            resolve(Boolean(data && data.service === "antigravity-relay-proxy"));
+          } catch {
+            resolve(false);
+          }
+        });
+      }
+    );
+    req.on("error", () => resolve(false));
+    req.on("timeout", () => {
+      req.destroy();
+      resolve(false);
+    });
+    req.end();
+  });
+}
+
 function hasLsDriftedToDirectCloudCodeUrlForHook(expectedProxyUrl = "") {
   try {
     const lsLogFile = resolveHookLsLogFile();
@@ -435,9 +478,11 @@ function hasLsDriftedToDirectCloudCodeUrlForHook(expectedProxyUrl = "") {
       const hasSetUrl = /(?:SetCloudCodeURL|cloud_code_url|CloudCodeURL)/i.test(line);
       const hasLocalUrl = normalizedExpected
         ? line.includes(normalizedExpected)
-        : /http:\/\/127\.0\.0\.1:809\d\b/i.test(line);
+        : /http:\/\/127\.0\.0\.1:\d{4,5}\b/i.test(line);
       const isSetCloudCodeRpc = /procedure="[^"]*SetCloudCodeURL"/i.test(line);
-      const isLocalProxyTraffic = /URL:\s*http:\/\/127\.0\.0\.1:809\d\/v1internal:/i.test(line);
+      const isLocalProxyTraffic = normalizedExpected
+        ? line.includes(`URL: ${normalizedExpected}/v1internal:`)
+        : /URL:\s*http:\/\/127\.0\.0\.1:\d{4,5}\/v1internal:/i.test(line);
       if ((hasSetUrl && hasLocalUrl) || isSetCloudCodeRpc || isLocalProxyTraffic) {
         lastLocalMountIdx = offset + line.length;
       }
@@ -448,6 +493,8 @@ function hasLsDriftedToDirectCloudCodeUrlForHook(expectedProxyUrl = "") {
       if (!line) continue;
       if (/antigravity-relay|local_proxy/i.test(line)) continue;
       if (
+        /http:\/\/127\.0\.0\.1:\d{4,5}\/v1internal:[^\r\n]*(?:connectex|connection refused|actively refused)/i.test(line) ||
+        /dial tcp 127\.0\.0\.1:\d{4,5}:[^\r\n]*(?:connectex|connection refused|actively refused)/i.test(line) ||
         /SetCloudCodeURL[^\r\n]*https:\/\/(?:daily-|autopush-)?cloudcode-pa\.googleapis\.com/i.test(line) ||
         /\[AuthProvider\]\s*(?:SetProjectID|SetUserTier|RefreshToken|OnAuthStateChanged)/i.test(line) ||
         /https:\/\/(?:daily-|autopush-)?cloudcode-pa\.googleapis\.com/i.test(line)
@@ -463,8 +510,28 @@ function hasLsDriftedToDirectCloudCodeUrlForHook(expectedProxyUrl = "") {
 
 async function ensureLocalCloudCodeProxyMounted(lsTarget, relayCfg, instMeta = null) {
   if (!lsTarget || !lsTarget.port || !lsTarget.csrf) return false;
-  const savedProxyUrl = String(instMeta?.cloudCodeProxyUrl || relayCfg?.__meta__?.cloudCodeProxyUrl || "").trim();
-  const proxyUrl = /^http:\/\/127\.0\.0\.1:809\d$/i.test(savedProxyUrl) ? savedProxyUrl : "http://127.0.0.1:8091";
+  const rawCandidates = [
+    instMeta?.cloudCodeProxyUrl,
+    relayCfg?.__meta__?.cloudCodeProxyUrl,
+    "http://127.0.0.1:8091"
+  ];
+  const candidates = [];
+  for (const raw of rawCandidates) {
+    const trimmed = String(raw || "").trim();
+    if (isValidLocalProxyUrl(trimmed) && !candidates.includes(trimmed)) {
+      candidates.push(trimmed);
+    }
+  }
+  let proxyUrl = "";
+  for (const cand of candidates) {
+    if (await pingLocalProxyAlive(cand, 350)) {
+      proxyUrl = cand;
+      break;
+    }
+  }
+  if (!proxyUrl) {
+    return false;
+  }
   const isIsoInst = Boolean(process.env.AGY_RELAY_INSTANCE_ID);
   const syncedAtMs = Math.max(
     Number(instMeta?.cloudCodeProxySyncedAt || 0),

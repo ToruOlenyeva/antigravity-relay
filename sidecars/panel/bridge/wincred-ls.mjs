@@ -1770,9 +1770,10 @@ export function scheduleDetachedLanguageServerRestart(
       writeWinCredToken(tokenToLock);
     }
     if (activeLs) {
-      const validProxyHint = /^http:\/\/127\.0\.0\.1:809\d$/i.test(String(proxyUrlHint || "").trim())
-        ? String(proxyUrlHint).trim()
-        : "";
+      const rawProxyHint = String(proxyUrlHint || "").trim();
+      const proxyHintMatch = /^http:\/\/127\.0\.0\.1:(\d{4,5})$/i.exec(rawProxyHint);
+      const proxyHintPort = proxyHintMatch ? Number(proxyHintMatch[1]) : 0;
+      const validProxyHint = (proxyHintPort >= 1024 && proxyHintPort <= 65535) ? rawProxyHint : "";
       const targetUrl = isGcpTarget
         ? "https://cloudcode-pa.googleapis.com"
         : (validProxyHint || "https://cloudcode-pa.googleapis.com");

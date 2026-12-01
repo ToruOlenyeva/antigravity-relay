@@ -140,6 +140,52 @@ function recordProxyFailure(cfg, info) {
   writeRelayConfig(cfg);
 }
 
+export function isValidLocalCloudCodeProxyUrl(rawUrl) {
+  const m = /^http:\/\/127\.0\.0\.1:(\d{4,5})$/i.exec(String(rawUrl || "").trim());
+  if (!m) return false;
+  const port = Number(m[1]);
+  return Number.isInteger(port) && port >= 1024 && port <= 65535;
+}
+
+export function verifyLocalCloudCodeProxyAlive(proxyUrl, opts = {}) {
+  return new Promise((resolve) => {
+    const trimmed = String(proxyUrl || "").trim();
+    if (!isValidLocalCloudCodeProxyUrl(trimmed)) return resolve(false);
+    const port = Number(trimmed.slice(trimmed.lastIndexOf(":") + 1));
+    const timeoutMs = Number(opts?.timeoutMs) > 0 ? Number(opts.timeoutMs) : 350;
+    const requireSamePid = Boolean(opts?.requireSamePid);
+    const req = http.request(
+      {
+        hostname: "127.0.0.1",
+        port,
+        path: "/__agy_proxy_ping",
+        method: "GET",
+        timeout: timeoutMs
+      },
+      (res) => {
+        const chunks = [];
+        res.on("data", (c) => chunks.push(c));
+        res.on("end", () => {
+          if (res.statusCode !== 200) return resolve(false);
+          try {
+            const data = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+            const validSvc = Boolean(data && data.service === "antigravity-relay-proxy");
+            resolve(validSvc && (!requireSamePid || data.pid === process.pid));
+          } catch {
+            resolve(false);
+          }
+        });
+      }
+    );
+    req.on("error", () => resolve(false));
+    req.on("timeout", () => {
+      req.destroy();
+      resolve(false);
+    });
+    req.end();
+  });
+}
+
 export function hasLsDriftedToDirectCloudCodeUrl(lsLogFile, expectedProxyUrl = "") {
   try {
     if (!lsLogFile || !fs.existsSync(lsLogFile)) return false;
@@ -166,9 +212,11 @@ export function hasLsDriftedToDirectCloudCodeUrl(lsLogFile, expectedProxyUrl = "
       const hasSetUrl = /(?:SetCloudCodeURL|cloud_code_url|CloudCodeURL)/i.test(line);
       const hasLocalUrl = normalizedExpected
         ? line.includes(normalizedExpected)
-        : /http:\/\/127\.0\.0\.1:809\d\b/i.test(line);
+        : /http:\/\/127\.0\.0\.1:\d{4,5}\b/i.test(line);
       const isSetCloudCodeRpc = /procedure="[^"]*SetCloudCodeURL"/i.test(line);
-      const isLocalProxyTraffic = /URL:\s*http:\/\/127\.0\.0\.1:809\d\/v1internal:/i.test(line);
+      const isLocalProxyTraffic = normalizedExpected
+        ? line.includes(`URL: ${normalizedExpected}/v1internal:`)
+        : /URL:\s*http:\/\/127\.0\.0\.1:\d{4,5}\/v1internal:/i.test(line);
       if ((hasSetUrl && hasLocalUrl) || isSetCloudCodeRpc || isLocalProxyTraffic) {
         lastLocalMountIdx = offset + line.length;
       }
@@ -179,6 +227,8 @@ export function hasLsDriftedToDirectCloudCodeUrl(lsLogFile, expectedProxyUrl = "
       if (!line) continue;
       if (/antigravity-relay|local_proxy/i.test(line)) continue;
       if (
+        /http:\/\/127\.0\.0\.1:\d{4,5}\/v1internal:[^\r\n]*(?:connectex|connection refused|actively refused)/i.test(line) ||
+        /dial tcp 127\.0\.0\.1:\d{4,5}:[^\r\n]*(?:connectex|connection refused|actively refused)/i.test(line) ||
         /SetCloudCodeURL[^\r\n]*https:\/\/(?:daily-|autopush-)?cloudcode-pa\.googleapis\.com/i.test(line) ||
         /\[AuthProvider\]\s*(?:SetProjectID|SetUserTier|RefreshToken|OnAuthStateChanged)/i.test(line) ||
         /https:\/\/(?:daily-|autopush-)?cloudcode-pa\.googleapis\.com/i.test(line)
@@ -1068,61 +1118,38 @@ const CLOUDCODE_PROXY_CANDIDATE_PORTS = [8091, 8092, 8093, 8094, 8095, 8096, 809
 globalThis.__agyCloudCodeProxyHandler = proxyCloudCodeRequest;
 
 export function getActiveCloudCodeProxyUrl(cfg = null) {
-  if (
-    globalThis.__agyCloudCodeProxyUrl &&
-    /^http:\/\/127\.0\.0\.1:809\d$/i.test(globalThis.__agyCloudCodeProxyUrl)
-  ) {
-    return globalThis.__agyCloudCodeProxyUrl;
+  const boundPort = Number(globalThis.__agyCloudCodeProxyPort || 0);
+  if (Number.isInteger(boundPort) && boundPort >= 1024 && boundPort <= 65535) {
+    return `http://127.0.0.1:${boundPort}`;
+  }
+  const memUrl = String(globalThis.__agyCloudCodeProxyUrl || "").trim();
+  if (isValidLocalCloudCodeProxyUrl(memUrl)) {
+    return memUrl;
   }
   const ctx = resolveCurrentInstanceContext();
   const instSaved = cfg ? String(getInstanceMeta(cfg, ctx)?.cloudCodeProxyUrl || "").trim() : "";
-  if (/^http:\/\/127\.0\.0\.1:809\d$/i.test(instSaved)) {
+  if (isValidLocalCloudCodeProxyUrl(instSaved)) {
     return instSaved;
   }
   const saved = !ctx.isIsolatedInstance ? String(cfg?.__meta__?.cloudCodeProxyUrl || "").trim() : "";
-  if (/^http:\/\/127\.0\.0\.1:809\d$/i.test(saved)) {
+  if (isValidLocalCloudCodeProxyUrl(saved)) {
     return saved;
   }
   return ctx.isIsolatedInstance ? "http://127.0.0.1:8092" : "http://127.0.0.1:8091";
 }
 
-function checkExistingRelayProxyOnPort(port) {
-  return new Promise((resolve) => {
-    if (!port || port <= 0) return resolve(false);
-    const req = http.request(
-      {
-        hostname: "127.0.0.1",
-        port,
-        path: "/__agy_proxy_ping",
-        method: "GET",
-        timeout: 350
-      },
-      (res) => {
-        const chunks = [];
-        res.on("data", (c) => chunks.push(c));
-        res.on("end", () => {
-          if (res.statusCode !== 200) return resolve(false);
-          try {
-            const data = JSON.parse(Buffer.concat(chunks).toString("utf8"));
-            resolve(Boolean(data && data.service === "antigravity-relay-proxy" && data.pid === process.pid));
-          } catch {
-            resolve(false);
-          }
-        });
-      }
-    );
-    req.on("error", () => resolve(false));
-    req.on("timeout", () => {
-      req.destroy();
-      resolve(false);
-    });
-    req.end();
-  });
+function isLocalProxyUrlListeningInProcess(proxyUrl) {
+  const srv = globalThis.__agyCloudCodeProxyServer;
+  const port = Number(globalThis.__agyCloudCodeProxyPort || 0);
+  if (!srv || !srv.listening || port < 1024 || port > 65535) return false;
+  return `http://127.0.0.1:${port}` === String(proxyUrl || "").trim();
 }
 
-function persistAndSyncProxyUrl(proxyUrl) {
-  if (!proxyUrl) return;
-  const effectiveUrl = proxyUrl;
+async function persistAndSyncProxyUrl(proxyUrl) {
+  const effectiveUrl = String(proxyUrl || "").trim();
+  if (!isValidLocalCloudCodeProxyUrl(effectiveUrl)) return;
+  const alive = isLocalProxyUrlListeningInProcess(effectiveUrl) || (await verifyLocalCloudCodeProxyAlive(effectiveUrl));
+  if (!alive) return;
   globalThis.__agyCloudCodeProxyUrl = effectiveUrl;
   try {
     const cfg = readRelayConfig();
@@ -1178,7 +1205,7 @@ function persistAndSyncProxyUrl(proxyUrl) {
 export function ensureCloudCodeProxyServer() {
   if (globalThis.__agyCloudCodeProxyServer) {
     if (globalThis.__agyCloudCodeProxyPort && !globalThis.__agyCloudCodeProxyUrl) {
-      persistAndSyncProxyUrl(`http://127.0.0.1:${globalThis.__agyCloudCodeProxyPort}`);
+      persistAndSyncProxyUrl(`http://127.0.0.1:${globalThis.__agyCloudCodeProxyPort}`).catch(() => {});
     }
     return globalThis.__agyCloudCodeProxyServer;
   }
@@ -1209,10 +1236,10 @@ export function ensureCloudCodeProxyServer() {
     srv.once("error", async (err) => {
       try { srv.close(); } catch {}
       if (err && err.code === "EADDRINUSE" && candidatePort > 0) {
-        const isOurProxy = await checkExistingRelayProxyOnPort(candidatePort);
+        const isOurProxy = await verifyLocalCloudCodeProxyAlive(`http://127.0.0.1:${candidatePort}`, { requireSamePid: true });
         if (isOurProxy) {
           globalThis.__agyCloudCodeProxyPort = candidatePort;
-          persistAndSyncProxyUrl(`http://127.0.0.1:${candidatePort}`);
+          persistAndSyncProxyUrl(`http://127.0.0.1:${candidatePort}`).catch(() => {});
           return;
         }
       }
@@ -1224,7 +1251,7 @@ export function ensureCloudCodeProxyServer() {
       srv.unref();
       globalThis.__agyCloudCodeProxyServer = srv;
       globalThis.__agyCloudCodeProxyPort = actualPort;
-      persistAndSyncProxyUrl(`http://127.0.0.1:${actualPort}`);
+      persistAndSyncProxyUrl(`http://127.0.0.1:${actualPort}`).catch(() => {});
     });
 
     srv.listen(candidatePort, "127.0.0.1");
@@ -1239,7 +1266,7 @@ export function startCloudCodeUrlDriftWatchdog() {
   globalThis.__agyCloudCodeDriftWatchdogStarted = true;
   let lastSize = -1;
   let lastMtimeMs = -1;
-  const timer = setInterval(() => {
+  const timer = setInterval(async () => {
     try {
       const ctx = resolveCurrentInstanceContext();
       if (!ctx?.lsLogFile || !fs.existsSync(ctx.lsLogFile)) return;
@@ -1253,8 +1280,14 @@ export function startCloudCodeUrlDriftWatchdog() {
       const hasPersonalRouting = hasActivePersonalRoutingConfig(cfg);
       if (isLiveGcp || !hasPersonalRouting) return;
       const proxyUrl = getActiveCloudCodeProxyUrl(cfg);
-      if (proxyUrl && hasLsDriftedToDirectCloudCodeUrl(ctx.lsLogFile, proxyUrl)) {
-        persistAndSyncProxyUrl(proxyUrl);
+      if (!isValidLocalCloudCodeProxyUrl(proxyUrl)) return;
+      const alive = isLocalProxyUrlListeningInProcess(proxyUrl) || (await verifyLocalCloudCodeProxyAlive(proxyUrl));
+      if (!alive) {
+        ensureCloudCodeProxyServer();
+        return;
+      }
+      if (hasLsDriftedToDirectCloudCodeUrl(ctx.lsLogFile, proxyUrl)) {
+        await persistAndSyncProxyUrl(proxyUrl);
       }
     } catch {}
   }, 3000);
@@ -1286,11 +1319,17 @@ export async function routeChannelEphemeral(accountId) {
   if (!isLiveGcp) {
     const ls = discoverLanguageServer(false) || discoverLanguageServer(true);
     const proxyUrl = getActiveCloudCodeProxyUrl(cfg);
-    if (ls) {
+    const alive = isValidLocalCloudCodeProxyUrl(proxyUrl) && (
+      isLocalProxyUrlListeningInProcess(proxyUrl) ||
+      (await verifyLocalCloudCodeProxyAlive(proxyUrl))
+    );
+    if (ls && alive) {
       await callLsRpc(ls, "SetCloudCodeURL", { url: proxyUrl }).catch(() => {});
       cfg.__meta__.cloudCodeProxyPid = ls.pid;
       cfg.__meta__.cloudCodeProxyMode = "local_proxy";
       cfg.__meta__.cloudCodeProxyUrl = proxyUrl;
+    } else if (!alive) {
+      ensureCloudCodeProxyServer();
     }
   }
 

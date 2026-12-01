@@ -218,18 +218,12 @@ function readLocalGcloudProjectsForEmail(email) {
 }
 
 /**
- * 调用 CloudCode PA HTTPS POST 接口的通用客户端封装（含 6 秒硬超时）。
- * @param {string} endpointPath 接口路径
- * @param {string} accessToken OAuth Bearer Token
- * @param {object} payloadObj 请求 JSON 载荷
- * @param {object} extraHeaders 额外请求头
- * @param {string} targetHostname 目标上游域名
- * @returns {Promise<{status: number, data: object|null, raw?: string, error?: string}>}
+ * 向 CloudCode PA 发起单次 HTTPS POST 请求（12s 硬超时）。
  */
-export async function callCloudCodeApi(endpointPath, accessToken, payloadObj = {}, extraHeaders = {}, targetHostname = "") {
+async function callCloudCodeApiOnce(endpointPath, accessToken, payloadObj = {}, extraHeaders = {}, targetHostname = "") {
   if (!accessToken) return { status: 0, data: null };
   const hostname = String(targetHostname || "").trim() || "cloudcode-pa.googleapis.com";
-  const proxyCtx = await createProxiedHttpsAgent(hostname, 443, { timeoutMs: 4000 });
+  const proxyCtx = await createProxiedHttpsAgent(hostname, 443, { timeoutMs: 6000 });
   return new Promise((resolve) => {
     const body = Buffer.from(JSON.stringify(payloadObj || {}), "utf8");
     let settled = false;
@@ -255,7 +249,7 @@ export async function callCloudCodeApi(endpointPath, accessToken, payloadObj = {
           "Content-Length": body.length,
           ...extraHeaders
         },
-        timeout: 8000
+        timeout: 12000
       },
       (res) => {
         const chunks = [];
@@ -273,7 +267,7 @@ export async function callCloudCodeApi(endpointPath, accessToken, payloadObj = {
     hardTimer = setTimeout(() => {
       req.destroy();
       finish({ status: -2, data: null, error: "timeout" });
-    }, 8000);
+    }, 12000);
     req.on("error", (err) => finish({ status: -1, data: null, error: err.message }));
     req.on("timeout", () => {
       req.destroy();
@@ -282,6 +276,22 @@ export async function callCloudCodeApi(endpointPath, accessToken, payloadObj = {
     req.write(body);
     req.end();
   });
+}
+
+/**
+ * 调用 CloudCode PA HTTPS POST 接口的通用客户端封装（含 12 秒硬超时与 1 次瞬态网络/超时退避重试）。
+ * @param {string} endpointPath 接口路径
+ * @param {string} accessToken OAuth Bearer Token
+ * @param {object} payloadObj 请求 JSON 载荷
+ * @param {object} extraHeaders 额外请求头
+ * @param {string} targetHostname 目标上游域名
+ * @returns {Promise<{status: number, data: object|null, raw?: string, error?: string}>}
+ */
+export async function callCloudCodeApi(endpointPath, accessToken, payloadObj = {}, extraHeaders = {}, targetHostname = "") {
+  const first = await callCloudCodeApiOnce(endpointPath, accessToken, payloadObj, extraHeaders, targetHostname);
+  if (first.status !== -1 && first.status !== -2) return first;
+  await new Promise((r) => setTimeout(r, 450));
+  return callCloudCodeApiOnce(endpointPath, accessToken, payloadObj, extraHeaders, targetHostname);
 }
 
 /**

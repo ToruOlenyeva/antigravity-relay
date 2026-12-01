@@ -88,9 +88,15 @@ antigravity-relay/
 ### 2.2 通道等级识别（含 Unknown 保底）、结构化错误抽屉与隔离多开
 `channel-catalog.mjs`、`cloudcode-discovery.mjs` 与 `quota-probe.mjs` 严格依据 Google 官方元数据判定通道等级、构建动态模型白名单并抽提结构化错误：
 1. <b>原生列表严格对齐、`dynamicModelRegistry` 动态自学习与 `Unknown` 保底</b>：前台活跃账号直读宿主 `GetUserStatus`（`clientModelConfigs`）真实可用列表并过滤 `disabled` / `Unavailable`；后台多账号探测以 `agentModelSorts` 原生白名单为准（剔除内部 `\bsonar\b` 代码分析节点），并通过 `dynamicModelRegistry` 实时学习占位符与 `Orchestrator (Argon)`（`MODEL_PLACEHOLDER_M668` $\rightarrow$ `gemini-pro-orchestrator-g1-pro`）映射，同时在 `index.html` 与徽章节点注入 `translate="no" class="notranslate"` 防外部 DOM 汉化劫持；未确认订阅源时保底标记为 `Unknown`。
-2. <b>多 OAuth Client 刷新隔离、结构化 `lastProbeError` 合并与 600s 路由冷却</b>：`wincred-ls.mjs` 中的 `buildCleanChannelToken` 完整保留与 `refresh_token` 一致的 `refreshedForRt` 字段，消除每次请求重复刷新 Token 的风暴；`parseCloudCodeApiError` 统一合并主错误、刷新异常与 `validationUrl` / `helpLinks` 写入 `acc.lastProbeError`，命中 `#3501` 或 `VALIDATION_REQUIRED` 时自动写入 `600000ms` 的 `routeBlockedUntil` 路由退避冷却。
+2. <b>多 OAuth Client 刷新隔离、结构化 `lastProbeError` 合并与 600s 路由冷却</b>：`wincred-ls.mjs` 中的 `buildCleanChannelToken` 完整保留与 `refresh_token` 一致的 `refreshedForRt` 字段，消除每次请求重复刷新 Token 的风暴；`callCloudCodeApi` 采用 `12s` 硬超时配合 1 次瞬态网络/超时退避重试，全量并发探测限制为 `2` 路以防代理通道 TLS 拥塞；`parseCloudCodeApiError` 统一合并主错误、刷新异常与 `validationUrl` / `helpLinks` 写入 `acc.lastProbeError`（且当主错误为瞬态 `network_error` 时严格隔离 `loadIneligibleInfo`，防止误拼 `SUBSCRIPTION_REQUIRED`），命中 `#3501` 或 `VALIDATION_REQUIRED` 时自动写入 `600000ms` 的 `routeBlockedUntil` 路由退避冷却。
 3. <b>3 卡片融合 UI 与 CSS Grid 行内配额手风琴</b>：主面板仅保留「会话思维签名」「通道与账号管理」「模型算力路由」三张核心卡片；每张账号卡片内部通过 CSS Grid（`grid-template-rows: 0fr <-> 1fr` 配合 `.account-quota-drawer-clip` 裁剪容器、`140ms cubic-bezier(0.2, 0, 0, 1)` 缓动）承载行内配额抽屉，消除传统 `content-visibility: allow-discrete` 折叠延迟并防止与报错抽屉视觉冲突。
 4. <b>独立多开实例（`+ 多开实例`）与双通道全链路硬隔离</b>：`oauth-launcher.mjs` 通过 `--user-data-dir=<path>` 实现 Chromium 实例目录隔离并保留主窗口 `writer_id`；OAuth 登录与删号归档按个人（`oauthTokensByEmail`）与 `GCP`（`gcpOAuthTokensByEmail`）物理分桶读写，`store.mjs` 并发落盘合并时校验通道类型、`savedAt` 与 `refresh_token` 轮换状态防止脏数据回滚。
+
+### 2.3 Antigravity 原生双 OAuth Client 选择与 `SearchGCPProjects` 项目发现机制
+为彻底对齐 Antigravity 客户端原生选项目行为，`wincred-ls.mjs`、`oauth-launcher.mjs` 与 `cloudcode-discovery.mjs` 实现原生双客户端分流与 GCP 扫描：
+1. <b>PE64 动态双 OAuth Client 识别与 MCP 客户端过滤</b>：`wincred-ls.mjs` 通过 `getOAuthClientForChannel(channelType)` 按通道精确选型——个人通道选用消费级客户端（`1071006060591-`），`GCP` 通道选用具备 Cloud Resource Manager API 权限的原生 GCP-TOS 客户端（`884354919052-`），并在刷新池与扫描流程中显式排除无关的 MCP Google Pay 客户端（`1098991175725-`）。
+2. <b>`AGY_GCP_OAUTH_SCOPES` 作用域隔离</b>：`GCP` 通道旁路授权使用专用作用域集合 `AGY_GCP_OAUTH_SCOPES`（移除仅限消费级的 `aicode` scope，保留 `cloud-platform`、`userinfo.email` 等标准 GCP 权限），并在刷新 Token 时通过 `refreshOAuthAccessToken(refreshToken, preferChannelType)` 优先匹配对应通道客户端。
+3. <b>原生 `SearchGCPProjects` 对齐与内嵌授权扫描引导</b>：`fetchCloudResourceV3Projects` 对齐宿主原生接口发起 `GET /v3/projects:search?query=state%3AACTIVE&pageSize=100`（不附带 `X-Goog-User-Project` 头），并在 `channel-catalog.mjs` 与前端 `app.js` 完整保留真实的 AI Studio GCP 项目（如 `gen-lang-client-` 开头项目，仅过滤内部消费池占位 ID）；当消费级 Token 触发 `403` 时返回 `reason: "gcp_oauth_required"`，由添加 GCP 抽屉警示条内嵌展示「授权 GCP 并扫描」一键补权按钮。
 
 ## 3. 双层通道架构：主通道重载切换 vs 个人通道免重载路由
 
@@ -101,7 +107,7 @@ antigravity-relay/
 
 ### 3.2 第二层：个人通道本地透明反向代理、漂移自愈与自动重试引擎
 当主界面处于任意个人通道时，底部「模型算力路由」在不重载界面的前提下完成跨个人账号算力接力（`GCP` 通道完全独立）：
-1. <b>`SetCloudCodeURL` 本地代理挂载与漂移自愈机制</b>：Sidecar 启动时按 `[8091..8099, 0]` 绑定端口并通过 `/__agy_proxy_ping` 验证复用意图。由于宿主客户端重连或 `[AuthProvider] SetProjectID` / `SetUserTier` 事件可能将 `language_server` 重置回直连 `https://daily-cloudcode-pa.googleapis.com`，系统在 `cloudcode-proxy.mjs`、`ls-bridge.mjs` 与 `relay-hook.cjs` 实现共享 64KB 日志尾漂移检测（`hasLsDriftedToDirectCloudCodeUrl`），配合 Sidecar `3s` `statSync` 低开销看门狗（`startCloudCodeUrlDriftWatchdog`）以及缩减至 `120s` 的同步缓存窗口，发现漂移瞬间立即重发 `SetCloudCodeURL` 修复路由盲窗。
+1. <b>`SetCloudCodeURL` 本地代理挂载、存活探活门禁与漂移自愈机制</b>：Sidecar 启动时按 `[8091..8099, 0]` 绑定本地回环端口，并在 `cloudcode-proxy.mjs`、`ls-bridge.mjs`、`relay-hook.cjs` 与 `wincred-ls.mjs` 中全链路放行任意合法高端口（`1024..65535`）；任何路径在调用 `SetCloudCodeURL` 指向本地代理前强制先执行 `/__agy_proxy_ping`（`350ms` 超时）探活门禁，彻底杜绝将未就绪或失效的 `8091` 死端口推给宿主导致 `connectex` 模型加载失败。由于宿主客户端重连或 `[AuthProvider] SetProjectID` / `SetUserTier` 事件可能将 `language_server` 重置回直连 `https://daily-cloudcode-pa.googleapis.com`，系统共享 64KB 日志尾漂移检测（`hasLsDriftedToDirectCloudCodeUrl`，同时识别直连 URL 漂移与失效本地端口 `connectex`/`connection refused` 报错），配合 Sidecar `3s` `statSync` 低开销看门狗（`startCloudCodeUrlDriftWatchdog`）以及缩减至 `120s` 的同步缓存窗口实时重挂真实存活的代理地址。
 2. <b>全账号候选池 2 层自动轮询与等级耗尽回退开关</b>：按「先周限额重置时间、再 5 小时限额重置时间」两层排序选路（同窗口锁定当前激活账号防跳变），配合 `routing.tierFallbackToAny` 开关决定目标等级/账号耗尽或 429 时是否跨号兜底。
 3. <b>429 / 5xx / 网络异常可中断退避重试引擎（`autoRetryOnTransientError`）</b>：由模型路由卡片中第二个胶囊开关控制（默认 `true`）。请求执行前绑定 `req.on("aborted")` 与 `res.on("close")` 取消监听（`sleepAbortable`）；按三类故障分配独立预算重试（未开始回写响应头前生效）：① 网络断连/超时最多 3 次退避 `[800, 1800, 3200]ms`；② 上游 `500/502/503/504` 最多 3 次退避 `[1000, 2200, 4000]ms`；③ 池内全部账号均遇 `429` 耗尽故障转移后，最多 2 次依据响应头 `Retry-After`（限幅 `[500, 6000]ms`）或 `[1500, 3000]ms` 退避冷却，清空 `excludedIds` 后重跑完整选路。
 4. <b>拦截 `/v1internal:fetchAvailableModels` 防 `0%` 锁死</b>：当主号配额归零但路由已配置可用个人号时自动注入目标余额百分比解除前端置灰；同时遵循 `GCP` 与个人通道上游网关、进程缓存锁及 Tink 密钥域三大物理边界，严格禁止反代直跨 `GCP`。

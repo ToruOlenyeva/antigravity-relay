@@ -75,7 +75,9 @@ import {
   getActiveCloudCodeProxyUrl,
   ensureCloudCodeProxyServer,
   routeChannelEphemeral,
-  hasLsDriftedToDirectCloudCodeUrl
+  hasLsDriftedToDirectCloudCodeUrl,
+  isValidLocalCloudCodeProxyUrl,
+  verifyLocalCloudCodeProxyAlive
 } from "./bridge/cloudcode-proxy.mjs";
 import {
   scrubRecentConversationsSignatures,
@@ -799,60 +801,70 @@ export async function fetchLiveSystemSnapshot(forceWinCred = false, opts = {}) {
     const hasPersonalRouting = hasActivePersonalRoutingConfig(cfg);
     const desiredProxyMode = (!isLiveGcp && hasPersonalRouting) ? "local_proxy" : "direct";
     const localProxyUrl = getActiveCloudCodeProxyUrl(cfg);
+    const localProxyAlive = desiredProxyMode === "local_proxy"
+      ? (isValidLocalCloudCodeProxyUrl(localProxyUrl) && (
+          (globalThis.__agyCloudCodeProxyServer?.listening && Number(globalThis.__agyCloudCodeProxyPort) > 0 && `http://127.0.0.1:${globalThis.__agyCloudCodeProxyPort}` === localProxyUrl) ||
+          (await verifyLocalCloudCodeProxyAlive(localProxyUrl))
+        ))
+      : false;
     const directUpstreamUrl = isLiveGcp
       ? "https://cloudcode-pa.googleapis.com"
       : "https://daily-cloudcode-pa.googleapis.com";
-    const targetUrl = desiredProxyMode === "local_proxy" ? localProxyUrl : directUpstreamUrl;
-    const syncedAtMs = Math.max(
-      Number(instMeta.cloudCodeProxySyncedAt || 0),
-      (!ctx.isIsolatedInstance &&
-        cfg.__meta__.cloudCodeProxyPid === ls.pid &&
-        cfg.__meta__.cloudCodeProxyMode === desiredProxyMode &&
-        cfg.__meta__.cloudCodeProxyUrl === targetUrl)
-        ? Number(cfg.__meta__.cloudCodeProxySyncedAt || 0)
-        : 0
-    );
-    const lastProxySyncAgo = Date.now() - syncedAtMs;
-    const syncKey = `${ctx.instanceId}:${ls.pid}:${desiredProxyMode}:${targetUrl}`;
-    const driftedToDirect = desiredProxyMode === "local_proxy" && hasLsDriftedToDirectCloudCodeUrl(ctx.lsLogFile, targetUrl);
-    const needsProxySync =
-      instMeta.cloudCodeProxyPid !== ls.pid ||
-      instMeta.cloudCodeProxyMode !== desiredProxyMode ||
-      instMeta.cloudCodeProxyUrl !== targetUrl ||
-      driftedToDirect ||
-      lastProxySyncAgo < 0 ||
-      lastProxySyncAgo > 120000;
-    if (needsProxySync) {
-      if (!globalThis.__agyInflightProxySyncMap) globalThis.__agyInflightProxySyncMap = new Map();
-      let syncPromise = globalThis.__agyInflightProxySyncMap.get(syncKey);
-      if (!syncPromise) {
-        const nowSyncAt = Date.now();
+    if (desiredProxyMode === "local_proxy" && !localProxyAlive) {
+      ensureCloudCodeProxyServer();
+    } else {
+      const targetUrl = desiredProxyMode === "local_proxy" ? localProxyUrl : directUpstreamUrl;
+      const syncedAtMs = Math.max(
+        Number(instMeta.cloudCodeProxySyncedAt || 0),
+        (!ctx.isIsolatedInstance &&
+          cfg.__meta__.cloudCodeProxyPid === ls.pid &&
+          cfg.__meta__.cloudCodeProxyMode === desiredProxyMode &&
+          cfg.__meta__.cloudCodeProxyUrl === targetUrl)
+          ? Number(cfg.__meta__.cloudCodeProxySyncedAt || 0)
+          : 0
+      );
+      const lastProxySyncAgo = Date.now() - syncedAtMs;
+      const syncKey = `${ctx.instanceId}:${ls.pid}:${desiredProxyMode}:${targetUrl}`;
+      const driftedToDirect = desiredProxyMode === "local_proxy" && hasLsDriftedToDirectCloudCodeUrl(ctx.lsLogFile, targetUrl);
+      const needsProxySync =
+        instMeta.cloudCodeProxyPid !== ls.pid ||
+        instMeta.cloudCodeProxyMode !== desiredProxyMode ||
+        instMeta.cloudCodeProxyUrl !== targetUrl ||
+        driftedToDirect ||
+        lastProxySyncAgo < 0 ||
+        lastProxySyncAgo > 120000;
+      if (needsProxySync) {
+        if (!globalThis.__agyInflightProxySyncMap) globalThis.__agyInflightProxySyncMap = new Map();
+        let syncPromise = globalThis.__agyInflightProxySyncMap.get(syncKey);
+        if (!syncPromise) {
+          const nowSyncAt = Date.now();
+          instMeta.cloudCodeProxyPid = ls.pid;
+          instMeta.cloudCodeProxyMode = desiredProxyMode;
+          instMeta.cloudCodeProxyUrl = targetUrl;
+          instMeta.cloudCodeProxySyncedAt = nowSyncAt;
+          if (!ctx.isIsolatedInstance) {
+            cfg.__meta__.cloudCodeProxyPid = ls.pid;
+            cfg.__meta__.cloudCodeProxyMode = desiredProxyMode;
+            cfg.__meta__.cloudCodeProxyUrl = targetUrl;
+            cfg.__meta__.cloudCodeProxySyncedAt = nowSyncAt;
+          }
+          syncPromise = callLsRpc(ls, "SetCloudCodeURL", { url: targetUrl })
+            .catch(() => {})
+            .finally(() => {
+              globalThis.__agyInflightProxySyncMap.delete(syncKey);
+            });
+          globalThis.__agyInflightProxySyncMap.set(syncKey, syncPromise);
+        }
+        await syncPromise;
+      } else if (desiredProxyMode === "direct") {
         instMeta.cloudCodeProxyPid = ls.pid;
-        instMeta.cloudCodeProxyMode = desiredProxyMode;
+        instMeta.cloudCodeProxyMode = "direct";
         instMeta.cloudCodeProxyUrl = targetUrl;
-        instMeta.cloudCodeProxySyncedAt = nowSyncAt;
         if (!ctx.isIsolatedInstance) {
           cfg.__meta__.cloudCodeProxyPid = ls.pid;
-          cfg.__meta__.cloudCodeProxyMode = desiredProxyMode;
+          cfg.__meta__.cloudCodeProxyMode = "direct";
           cfg.__meta__.cloudCodeProxyUrl = targetUrl;
-          cfg.__meta__.cloudCodeProxySyncedAt = nowSyncAt;
         }
-        syncPromise = callLsRpc(ls, "SetCloudCodeURL", { url: targetUrl })
-          .catch(() => {})
-          .finally(() => {
-            globalThis.__agyInflightProxySyncMap.delete(syncKey);
-          });
-        globalThis.__agyInflightProxySyncMap.set(syncKey, syncPromise);
-      }
-      await syncPromise;
-    } else if (desiredProxyMode === "direct") {
-      instMeta.cloudCodeProxyPid = ls.pid;
-      instMeta.cloudCodeProxyMode = "direct";
-      instMeta.cloudCodeProxyUrl = targetUrl;
-      if (!ctx.isIsolatedInstance) {
-        cfg.__meta__.cloudCodeProxyPid = ls.pid;
-        cfg.__meta__.cloudCodeProxyMode = "direct";
-        cfg.__meta__.cloudCodeProxyUrl = targetUrl;
       }
     }
   }
