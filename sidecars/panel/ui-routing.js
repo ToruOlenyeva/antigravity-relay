@@ -499,15 +499,15 @@ function selectAutoPollChannel(accounts, m, activeChannelId, thresholdPct = 5, o
   const allowFallback = opts?.allowFallback !== false;
   const excludeAccountId = String(opts?.excludeAccountId || "").trim();
 
-  const collectAndRank = (tierFilterKey = "") => {
+  const collectAndRank = (tierFilterKey = "", { preferLowerTier = false } = {}) => {
     const candidates = [];
     for (const acc of accounts) {
       const isGcp = acc.channelType === "gcp" || Boolean(acc.gcpProjectId);
       if (isGcp || (excludeAccountId && acc.id === excludeAccountId) || isChannelTemporarilyBlockedUi(acc)) continue;
-      if (tierFilterKey) {
-        const accTier = typeof getPersonalAccountTierKeyUi === "function" ? getPersonalAccountTierKeyUi(acc) : "";
-        if (accTier !== tierFilterKey) continue;
-      }
+      const accTier = typeof getPersonalAccountTierKeyUi === "function" ? getPersonalAccountTierKeyUi(acc) : "";
+      if (tierFilterKey && accTier !== tierFilterKey) continue;
+      const tierIdx = PERSONAL_TIER_KEYS_UI.indexOf(accTier);
+      const tierRank = tierIdx >= 0 ? tierIdx : PERSONAL_TIER_KEYS_UI.length;
       for (const pool of poolOrder) {
         const poolSnap = acc.cachedQuotaByPool?.[pool] || (pool === preferredPool ? acc.cachedQuota : null);
         if (!poolSnap) continue;
@@ -526,6 +526,7 @@ function selectAutoPollChannel(accounts, m, activeChannelId, thresholdPct = 5, o
           matched,
           dual,
           isGcp: false,
+          tierRank,
           weeklyPct: dual.weeklyPct,
           fiveHourPct: dual.fiveHourPct,
           fiveHourAboveThreshold,
@@ -539,6 +540,9 @@ function selectAutoPollChannel(accounts, m, activeChannelId, thresholdPct = 5, o
     if (candidates.length === 0) return null;
 
     candidates.sort((a, b) => {
+      if (preferLowerTier && a.tierRank !== b.tierRank) {
+        return a.tierRank - b.tierRank;
+      }
       if (a.fiveHourAboveThreshold !== b.fiveHourAboveThreshold) {
         return a.fiveHourAboveThreshold ? -1 : 1;
       }
@@ -564,7 +568,7 @@ function selectAutoPollChannel(accounts, m, activeChannelId, thresholdPct = 5, o
     const tierHit = collectAndRank(preferredTierKey);
     if (tierHit) return { ...tierHit, matchedTier: true, fallbackUsed: false };
     if (!allowFallback) return null;
-    const fbHit = collectAndRank("");
+    const fbHit = collectAndRank("", { preferLowerTier: true });
     return fbHit ? { ...fbHit, matchedTier: false, fallbackUsed: true } : null;
   }
 

@@ -291,6 +291,13 @@ export function hasActivePersonalRoutingConfig(_cfg) {
   return true;
 }
 
+const FALLBACK_TIER_ORDER = ["free", "plus", "pro_lite", "pro", "ultra"];
+
+function getFallbackTierRank(acc) {
+  const idx = FALLBACK_TIER_ORDER.indexOf(getPersonalAccountTierKey(acc));
+  return idx >= 0 ? idx : FALLBACK_TIER_ORDER.length;
+}
+
 export function selectBestPersonalRouteCandidate(baseFamily, cfg, excludedIds = null, opts = null) {
   const accounts = Object.values(cfg?.accounts || {});
   const activeEmail = (cfg?.__meta__?.activeEmail || "").trim();
@@ -318,7 +325,7 @@ export function selectBestPersonalRouteCandidate(baseFamily, cfg, excludedIds = 
     return errAt > 0 && (nowMs - errAt) < 600000 && /#3501|valid license|\b401\b|\b403\b/i.test(errMsg);
   };
 
-  const collectAndRank = (tierFilterKey = "") => {
+  const collectAndRank = (tierFilterKey = "", { preferLowerTier = false } = {}) => {
     const candidates = [];
     for (const acc of accounts) {
       const isGcp = acc.channelType === "gcp" || Boolean(acc.gcpProjectId);
@@ -356,6 +363,7 @@ export function selectBestPersonalRouteCandidate(baseFamily, cfg, excludedIds = 
           pool: poolKey,
           upstreamHostname: getCloudCodeHostnameForPool(poolKey, false),
           matched,
+          tierRank: getFallbackTierRank(acc),
           weeklyPct: dual.weeklyPct,
           fiveHourPct: dual.fiveHourPct,
           fiveHourAboveThreshold,
@@ -369,6 +377,9 @@ export function selectBestPersonalRouteCandidate(baseFamily, cfg, excludedIds = 
 
     if (candidates.length === 0) return null;
     candidates.sort((a, b) => {
+      if (preferLowerTier && a.tierRank !== b.tierRank) {
+        return a.tierRank - b.tierRank;
+      }
       if (a.fiveHourAboveThreshold !== b.fiveHourAboveThreshold) {
         return a.fiveHourAboveThreshold ? -1 : 1;
       }
@@ -393,7 +404,7 @@ export function selectBestPersonalRouteCandidate(baseFamily, cfg, excludedIds = 
       return { ...matchedTierCand, matchedTier: true, fallbackUsed: false };
     }
     if (!allowFallback) return null;
-    const fallbackCand = collectAndRank("");
+    const fallbackCand = collectAndRank("", { preferLowerTier: true });
     return fallbackCand ? { ...fallbackCand, matchedTier: false, fallbackUsed: true } : null;
   }
 

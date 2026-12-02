@@ -112,7 +112,7 @@ antigravity-relay/
 ### 3.2 第二层：个人通道本地透明反向代理、漂移自愈与自动重试引擎
 当主界面处于任意个人通道时，底部「模型算力路由」在不重载界面的前提下完成跨个人账号算力接力（`GCP` 通道完全独立）：
 1. <b>`SetCloudCodeURL` 本地代理挂载、存活探活门禁与漂移自愈机制</b>：Sidecar 启动时按 `[8091..8099, 0]` 绑定本地回环端口，并在 `cloudcode-proxy.mjs`、`ls-bridge.mjs`、`relay-hook.cjs` 与 `wincred-ls.mjs` 中全链路放行任意合法高端口（`1024..65535`）；任何路径在调用 `SetCloudCodeURL` 指向本地代理前强制先执行 `/__agy_proxy_ping`（`350ms` 超时）探活门禁，彻底杜绝将未就绪或失效的 `8091` 死端口推给宿主导致 `connectex` 模型加载失败。由于宿主客户端重连或 `[AuthProvider] SetProjectID` / `SetUserTier` 事件可能将 `language_server` 重置回直连 `https://daily-cloudcode-pa.googleapis.com`，系统共享 64KB 日志尾漂移检测（`hasLsDriftedToDirectCloudCodeUrl`，同时识别直连 URL 漂移与失效本地端口 `connectex`/`connection refused` 报错），配合 Sidecar `3s` `statSync` 低开销看门狗（`startCloudCodeUrlDriftWatchdog`）以及缩减至 `120s` 的同步缓存窗口实时重挂真实存活的代理地址。
-2. <b>全账号候选池 2 层自动轮询与等级耗尽回退开关</b>：按「先周限额重置时间、再 5 小时限额重置时间」两层排序选路（同窗口锁定当前激活账号防跳变），配合 `routing.tierFallbackToAny` 开关决定目标等级/账号耗尽或 429 时是否跨号兜底。
+2. <b>全账号候选池 2 层自动轮询与低等级优先耗尽回退开关</b>：全池自动轮询（`auto_poll`）按「先周限额重置时间、再 5 小时限额重置时间」两层排序选路（同窗口锁定当前激活账号防跳变）；开启 `routing.tierFallbackToAny` 时，指定等级或指定账号耗尽 / 429 将按低等级优先顺序（`Free -> Plus -> Trial Pro -> Paid Pro -> Ultra`，同等级内仍按双层重置时间优先）跨号兜底以节省高阶付费额度。
 3. <b>429 / 5xx / 网络异常可中断退避重试引擎（`autoRetryOnTransientError`）</b>：由模型路由卡片中第二个胶囊开关控制（默认 `true`）。请求执行前绑定 `req.on("aborted")` 与 `res.on("close")` 取消监听（`sleepAbortable`）；按三类故障分配独立预算重试（未开始回写响应头前生效）：① 网络断连/超时最多 3 次退避 `[800, 1800, 3200]ms`；② 上游 `500/502/503/504` 最多 3 次退避 `[1000, 2200, 4000]ms`；③ 池内全部账号均遇 `429` 耗尽故障转移后，最多 2 次依据响应头 `Retry-After`（限幅 `[500, 6000]ms`）或 `[1500, 3000]ms` 退避冷却，清空 `excludedIds` 后重跑完整选路。
 4. <b>拦截 `/v1internal:fetchAvailableModels` 防 `0%` 锁死</b>：当主号配额归零但路由已配置可用个人号时自动注入目标余额百分比解除前端置灰；同时遵循 `GCP` 与个人通道上游网关、进程缓存锁及 Tink 密钥域三大物理边界，严格禁止反代直跨 `GCP`。
 

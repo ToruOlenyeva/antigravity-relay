@@ -260,12 +260,14 @@ function resolveBestAvailableChannelSpec(baseModelName, relayCfg, activeMeta = n
   const excludeAccountId = String(opts?.excludeAccountId || "").trim();
   const nowMs = Date.now();
 
-  const collectAndRank = (tierFilterKey = "") => {
+  const collectAndRank = (tierFilterKey = "", { preferLowerTier = false } = {}) => {
     const candidates = [];
     for (const acc of accounts) {
       const isGcp = acc.channelType === "gcp" || Boolean(acc.gcpProjectId);
       if (isGcp || (excludeAccountId && acc.id === excludeAccountId) || isTemporarilyBlockedForHook(acc, nowMs)) continue;
       if (tierFilterKey && getPersonalAccountTierKeyForHook(acc) !== tierFilterKey) continue;
+      const tierIdx = PERSONAL_TIER_KEYS_HOOK.indexOf(getPersonalAccountTierKeyForHook(acc));
+      const tierRank = tierIdx >= 0 ? tierIdx : PERSONAL_TIER_KEYS_HOOK.length;
       for (const pool of poolOrder) {
         const poolQuota = acc?.cachedQuotaByPool?.[pool] || (pool === preferredPool ? acc?.cachedQuota : null);
         if (!poolQuota || typeof poolQuota !== "object") continue;
@@ -286,6 +288,7 @@ function resolveBestAvailableChannelSpec(baseModelName, relayCfg, activeMeta = n
         candidates.push({
           acc,
           pool,
+          tierRank,
           weeklyPct: dual.weeklyPct,
           fiveHourPct: dual.fiveHourPct,
           fiveHourAboveThreshold,
@@ -301,6 +304,9 @@ function resolveBestAvailableChannelSpec(baseModelName, relayCfg, activeMeta = n
     if (candidates.length === 0) return null;
 
     candidates.sort((a, b) => {
+      if (preferLowerTier && a.tierRank !== b.tierRank) {
+        return a.tierRank - b.tierRank;
+      }
       if (a.fiveHourAboveThreshold !== b.fiveHourAboveThreshold) {
         return a.fiveHourAboveThreshold ? -1 : 1;
       }
@@ -325,7 +331,7 @@ function resolveBestAvailableChannelSpec(baseModelName, relayCfg, activeMeta = n
     const matchedTierSpec = collectAndRank(preferredTierKey);
     if (matchedTierSpec) return matchedTierSpec;
     if (!allowFallback) return null;
-    return collectAndRank("");
+    return collectAndRank("", { preferLowerTier: true });
   }
 
   return collectAndRank("");
