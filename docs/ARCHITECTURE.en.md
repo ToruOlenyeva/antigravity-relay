@@ -22,21 +22,25 @@ antigravity-relay/
 │   └── panel/                   # Native build-free decoupled Sidecar panel
 │       ├── bridge/              # Cohesive backend domain sub-modules
 │       │   ├── channel-catalog.mjs     # Tier detection, API error parsing, model catalog & normalization
-│       │   ├── cloudcode-discovery.mjs # CloudCode API transport, GCP project discovery & response parsing
-│       │   ├── cloudcode-proxy.mjs     # Local proxy, SetCloudCodeURL drift watchdog & 429/5xx retry engine
-│       │   ├── net-proxy.mjs           # System proxy & CONNECT tunnel HTTPS transport adapter
+│       │   ├── channel-switch.mjs      # GCP card upsert, pool switch, billing & quad-store switching
+│       │   ├── cloudcode-discovery.mjs # CloudCode gzip transport, GCP discovery & response parsing
+│       │   ├── cloudcode-proxy.mjs     # Local proxy, SetCloudCodeURL liveness watchdog & retry engine
+│       │   ├── ls-rpc.mjs              # Incremental LS log byte-cursor parser, process scan & Connect-RPC
+│       │   ├── net-proxy.mjs           # System proxy detect, non-pooled CONNECT & SOCKS5 tunnel adapter
 │       │   ├── oauth-extract.mjs       # PE64 binary dynamic OAuth client extractor
 │       │   ├── oauth-launcher.mjs      # Isolated OAuth, multi-instance launcher & telemetry
 │       │   ├── plugin-updater.mjs      # Git/ZIP self-updater with dirty-worktree protection
-│       │   ├── quota-probe.mjs         # Multi-channel probe orchestrator, error merge & 600s cooldown
+│       │   ├── quota-probe.mjs         # Multi-channel probe orchestrator, in-flight dedup & 600s cooldown
 │       │   ├── route-selector.mjs      # Model family resolver & two-layer personal router
 │       │   ├── signature-scrub.mjs     # Offline SQLite Protobuf signature scrubber
+│       │   ├── snapshot-reconcile.mjs  # Host appearance reader, token backfill & quota reconciliation
 │       │   ├── token-vault.mjs         # Windows DPAPI at-rest token encryption/decryption engine
-│       │   └── wincred-ls.mjs          # WinCred P/Invoke, multi-client OAuth & LS RPC
+│       │   ├── wincred-auth.mjs        # Dual OAuth client router, WinCred P/Invoke & token refresh
+│       │   └── wincred-ls.mjs          # Instance store sync (app_storage/state.vscdb) & compat barrel
 │       ├── app.js               # Frontend interaction, custom dropdowns, lifecycle & sync engine
 │       ├── i18n.js              # Strictly isolated English and Chinese dictionary
 │       ├── index.html           # Frontend 3-card HTML skeleton structure
-│       ├── ls-bridge.mjs        # Backend orchestrator and barrel export facade
+│       ├── ls-bridge.mjs        # Backend orchestrator, snapshot builder & barrel export facade
 │       ├── main.mjs             # Backend dual-port HTTP router and SSE broadcaster
 │       ├── store.mjs            # Atomic config persistence and stale model sanitizer
 │       ├── styles.css           # Frontend adaptive light/dark and Modern/Classic stylesheet
@@ -88,7 +92,7 @@ antigravity-relay/
 ### 2.2 Tier Classification (Unknown Fallback), Inline Accordions & Multi-Instance Isolation
 `channel-catalog.mjs`, `cloudcode-discovery.mjs`, and `quota-probe.mjs` classify tiers, assemble live model whitelists, and normalize probe diagnostics from upstream metadata:
 1. <b>Strict Native List Alignment, `dynamicModelRegistry` Self-Learning & `Unknown` Fallback</b>: Foreground active accounts read live available models directly from host `GetUserStatus` (`clientModelConfigs`), filtering out `disabled` / `Unavailable`; background probes strictly adhere to the `agentModelSorts` whitelist (excluding `\bsonar\b` telemetry nodes) and auto-learn placeholders plus `Orchestrator (Argon)` (`MODEL_PLACEHOLDER_M668` $\rightarrow$ `gemini-pro-orchestrator-g1-pro`) into `dynamicModelRegistry`, while enforcing `translate="no" class="notranslate"` on badges and falling back to `Unknown` when unverified.
-2. <b>Isolated OAuth Refresh, Merged `lastProbeError` & 600s Routing Cooldown</b>: `buildCleanChannelToken` preserves `refreshedForRt` matching `refresh_token` to eliminate per-request OAuth refresh storms; `callCloudCodeApi` enforces a `12s` timeout with 1 transient retry and caps full-pool probes to `2` concurrent workers to avoid proxy TLS congestion; `parseCloudCodeApiError` merges primary HTTP failures, refresh errors, `validationUrl`, and `helpLinks` into `acc.lastProbeError` (excluding `loadIneligibleInfo` when the primary failure is a transient `network_error`), stamping a `600000ms` `routeBlockedUntil` cooldown on `#3501` and `VALIDATION_REQUIRED` errors.
+2. <b>Isolated OAuth Refresh, Probe Resilience & 600s Routing Cooldown</b>: `buildCleanChannelToken` in `wincred-auth.mjs` preserves `refreshedForRt` matching `refresh_token`; `net-proxy.mjs` forces `agent: false` (plus `setNoDelay(true)`) on HTTP `CONNECT` requests so Node 26's default `keepAlive` globalAgent never pools half-closed tunnel sockets, falling back direct only on `ECONNREFUSED` / `ENOTFOUND` / `EHOSTUNREACH` / `ENETUNREACH` while retrying transient tunnel errors and returning `proxyFailed: true` instead of hanging on direct black-hole IPs; `callCloudCodeApi` negotiates `Accept-Encoding: gzip, deflate, br` (shrinking `fetchAvailableModels` from `~264KB` to `~15KB`) with a `12s` timeout, 1 retry, `2`-worker concurrency cap, per-channel in-flight Promise deduplication in `probeChannelQuotaSnapshot`, `15s` post-stream background refresh debouncing in `cloudcode-proxy.mjs`, and no redundant re-probing when `companionProjectId` is empty; `parseCloudCodeApiError` excludes `loadIneligibleInfo` under transient `network_error`, suppresses single background network hiccups when valid `cachedQuota` exists (`>= 2` threshold), and stamps a `600000ms` cooldown on `#3501` / `VALIDATION_REQUIRED`.
 3. <b>Three-Card Fused UI & CSS Grid Inline Quota Accordions</b>: Consolidates the dashboard into Session Thought Signature, Channels & Accounts, and Model Routing; each account card renders its inline quota drawer using CSS Grid (`grid-template-rows: 0fr <-> 1fr` with a `.account-quota-drawer-clip` overflow wrapper and `140ms cubic-bezier(0.2, 0, 0, 1)` timing), eliminating discrete `content-visibility` collapse stalls and keeping error drawers independent.
 4. <b>Isolated Multi-Instance Launcher (`+ Multi-Instance`) & Hard Bucket Separation</b>: `oauth-launcher.mjs` isolates Chromium `userData` via `--user-data-dir=<path>` while preserving primary `writer_id`; OAuth logins and account deletions segregate personal (`oauthTokensByEmail`) and `GCP` (`gcpOAuthTokensByEmail`) credentials across physical buckets, with `store.mjs` validating channel type, `savedAt`, and rotated `refresh_token` during concurrent writes.
 

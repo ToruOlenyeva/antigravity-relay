@@ -3,6 +3,7 @@
 import https from "node:https";
 import fs from "node:fs";
 import path from "node:path";
+import zlib from "node:zlib";
 import { readRelayConfig, writeRelayConfig } from "../store.mjs";
 import { createProxiedHttpsAgent } from "./net-proxy.mjs";
 import {
@@ -62,6 +63,18 @@ export function getCloudCodeHostnameForPool(_pool = "daily", isGcp = false) {
  * @param {object} extraHeaders 额外请求头
  * @returns {Promise<{status: number, rawText: string, data: object|null}>}
  */
+function decodeHttpBody(chunks, contentEncoding = "") {
+  const buf = Buffer.concat(chunks || []);
+  const enc = String(contentEncoding || "").toLowerCase();
+  if (!buf.length || !enc) return buf.toString("utf8");
+  try {
+    if (enc.includes("gzip")) return zlib.gunzipSync(buf).toString("utf8");
+    if (enc.includes("deflate")) return zlib.inflateSync(buf).toString("utf8");
+    if (enc.includes("br")) return zlib.brotliDecompressSync(buf).toString("utf8");
+  } catch {}
+  return buf.toString("utf8");
+}
+
 async function fetchCloudResourceJson(requestPath, accessToken, extraHeaders = {}) {
   if (!accessToken) return { status: 0, rawText: "", data: null };
   const proxyCtx = await createProxiedHttpsAgent("cloudresourcemanager.googleapis.com", 443, { timeoutMs: 3500 });
@@ -89,6 +102,7 @@ async function fetchCloudResourceJson(requestPath, accessToken, extraHeaders = {
         headers: {
           Authorization: `Bearer ${accessToken}`,
           Accept: "application/json",
+          "Accept-Encoding": "gzip, deflate, br",
           ...extraHeaders
         },
         timeout: 6000
@@ -97,7 +111,7 @@ async function fetchCloudResourceJson(requestPath, accessToken, extraHeaders = {
         const chunks = [];
         res.on("data", (c) => chunks.push(c));
         res.on("end", () => {
-          const rawText = Buffer.concat(chunks).toString("utf8");
+          const rawText = decodeHttpBody(chunks, res.headers["content-encoding"]);
           let data = null;
           try {
             data = JSON.parse(rawText);
@@ -253,6 +267,7 @@ async function callCloudCodeApiOnce(endpointPath, accessToken, payloadObj = {}, 
         headers: {
           Authorization: `Bearer ${accessToken}`,
           "Content-Type": "application/json",
+          "Accept-Encoding": "gzip, deflate, br",
           "User-Agent": getCloudCodeUserAgent(),
           "Content-Length": body.length,
           ...extraHeaders
@@ -263,7 +278,7 @@ async function callCloudCodeApiOnce(endpointPath, accessToken, payloadObj = {}, 
         const chunks = [];
         res.on("data", (c) => chunks.push(c));
         res.on("end", () => {
-          const raw = Buffer.concat(chunks).toString("utf8");
+          const raw = decodeHttpBody(chunks, res.headers["content-encoding"]);
           try {
             finish({ status: res.statusCode || 0, data: JSON.parse(raw) });
           } catch {

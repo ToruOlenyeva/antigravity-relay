@@ -22,21 +22,25 @@ antigravity-relay/
 │   └── panel/                   # 原生免构建前后端物理分离 Sidecar 面板
 │       ├── bridge/              # 后端高内聚业务子模块目录
 │       │   ├── channel-catalog.mjs     # 通道等级判定、API 错误解析、模型目录与凭据归一化
-│       │   ├── cloudcode-discovery.mjs # CloudCode API 传输、GCP 项目多源发现与响应解析
-│       │   ├── cloudcode-proxy.mjs     # 本地反代、SetCloudCodeURL 漂移看门狗与 429/5xx 退避重试
-│       │   ├── net-proxy.mjs           # 系统代理与 CONNECT 隧道 HTTPS 传输适配器
+│       │   ├── channel-switch.mjs      # GCP 卡片增改、配额池切换、切项目与四重切号动作
+│       │   ├── cloudcode-discovery.mjs # CloudCode API gzip 传输、GCP 多源发现与响应解析
+│       │   ├── cloudcode-proxy.mjs     # 本地反代、SetCloudCodeURL 探活看门狗与 429/5xx 退避重试
+│       │   ├── ls-rpc.mjs              # LS 日志字节游标增量解析、进程发现与 Connect-RPC
+│       │   ├── net-proxy.mjs           # 系统代理探测、防池化 CONNECT 与 SOCKS5 隧道适配器
 │       │   ├── oauth-extract.mjs       # PE64 客户端二进制动态 OAuth 客户端提取器
 │       │   ├── oauth-launcher.mjs      # 旁路 OAuth 登录、多开隔离实例与会话遥测
 │       │   ├── plugin-updater.mjs      # Git/ZIP 独立插件自更新器与未提交改动保护
-│       │   ├── quota-probe.mjs         # 多通道配额探测编排、错误合并与 600s 路由退避控制
+│       │   ├── quota-probe.mjs         # 多通道配额探测编排、in-flight 去重与 600s 冷却控制
 │       │   ├── route-selector.mjs      # 模型家族映射与双层重置时间个人通道选路器
 │       │   ├── signature-scrub.mjs     # SQLite Protobuf 思维签名离线无损剥离器
+│       │   ├── snapshot-reconcile.mjs  # 宿主外观读取、实时凭据回填与模型/配额快照对账
 │       │   ├── token-vault.mjs         # Windows DPAPI 本地静态 Token 加解密引擎
-│       │   └── wincred-ls.mjs          # WinCred P/Invoke、多客户端刷新与 LS RPC
+│       │   ├── wincred-auth.mjs        # 双 OAuth 客户端选型、WinCred P/Invoke 与令牌刷新
+│       │   └── wincred-ls.mjs          # 实例存储同步 (app_storage/state.vscdb) 与统一兼容门面
 │       ├── app.js               # 前端核心交互、自定义下拉、生命周期与状态同步引擎
 │       ├── i18n.js              # 前端中英双语严格隔离词典
 │       ├── index.html           # 前端 3 卡片骨架页面
-│       ├── ls-bridge.mjs        # 后端主协调器与统一导出门面
+│       ├── ls-bridge.mjs        # 后端主协调器、实时快照组装与统一导出门面
 │       ├── main.mjs             # 后端双端口 HTTP 路由与 SSE 实时广播入口
 │       ├── store.mjs            # 配置原子化落盘与脏模型自动清洗
 │       ├── styles.css           # 前端深浅色与现代/经典双风格样式表
@@ -88,7 +92,7 @@ antigravity-relay/
 ### 2.2 通道等级识别（含 Unknown 保底）、结构化错误抽屉与隔离多开
 `channel-catalog.mjs`、`cloudcode-discovery.mjs` 与 `quota-probe.mjs` 严格依据 Google 官方元数据判定通道等级、构建动态模型白名单并抽提结构化错误：
 1. <b>原生列表严格对齐、`dynamicModelRegistry` 动态自学习与 `Unknown` 保底</b>：前台活跃账号直读宿主 `GetUserStatus`（`clientModelConfigs`）真实可用列表并过滤 `disabled` / `Unavailable`；后台多账号探测以 `agentModelSorts` 原生白名单为准（剔除内部 `\bsonar\b` 代码分析节点），并通过 `dynamicModelRegistry` 实时学习占位符与 `Orchestrator (Argon)`（`MODEL_PLACEHOLDER_M668` $\rightarrow$ `gemini-pro-orchestrator-g1-pro`）映射，同时在 `index.html` 与徽章节点注入 `translate="no" class="notranslate"` 防外部 DOM 汉化劫持；未确认订阅源时保底标记为 `Unknown`。
-2. <b>多 OAuth Client 刷新隔离、结构化 `lastProbeError` 合并与 600s 路由冷却</b>：`wincred-ls.mjs` 中的 `buildCleanChannelToken` 完整保留与 `refresh_token` 一致的 `refreshedForRt` 字段，消除每次请求重复刷新 Token 的风暴；`callCloudCodeApi` 采用 `12s` 硬超时配合 1 次瞬态网络/超时退避重试，全量并发探测限制为 `2` 路以防代理通道 TLS 拥塞；`parseCloudCodeApiError` 统一合并主错误、刷新异常与 `validationUrl` / `helpLinks` 写入 `acc.lastProbeError`（且当主错误为瞬态 `network_error` 时严格隔离 `loadIneligibleInfo`，防止误拼 `SUBSCRIPTION_REQUIRED`），命中 `#3501` 或 `VALIDATION_REQUIRED` 时自动写入 `600000ms` 的 `routeBlockedUntil` 路由退避冷却。
+2. <b>多 OAuth Client 刷新隔离、探测防风暴韧性与 600s 路由冷却</b>：`wincred-auth.mjs` 中的 `buildCleanChannelToken` 完整保留与 `refresh_token` 一致的 `refreshedForRt` 字段；`net-proxy.mjs` 对 HTTP `CONNECT` 强制传 `agent: false`（配合 `setNoDelay(true)`）杜绝 Node 26 默认 `keepAlive` 连接池复用半关闭隧道套接字，仅在 `ECONNREFUSED` / `ENOTFOUND` / `EHOSTUNREACH` / `ENETUNREACH` 代理端口彻底不可达时回退直连，其余隧道抖动优先以新套接字重试代理并透传 `proxyFailed: true`（严禁静默跌入被墙 IP 直连黑洞）；`callCloudCodeApi` 携带 `Accept-Encoding: gzip, deflate, br` 将 `fetchAvailableModels` 载荷从 `~264KB` 压缩至 `~15KB`，配合 `12s` 硬超时、1 次瞬态退避重试、`2` 路并发限制、`probeChannelQuotaSnapshot` 按 `channelId` 维度 in-flight Promise 去重、`cloudcode-proxy.mjs` 流式结束 `15s` 后台刷新防抖，并取消新版消费号 `companionProjectId === ""` 触发的循环重探；`parseCloudCodeApiError` 写入 `acc.lastProbeError` 时在 `network_error` 下隔离 `loadIneligibleInfo`，且对已持有效配额的账号仅在后台连续 `>= 2` 次网络超时后才写入红标，命中 `#3501` 或 `VALIDATION_REQUIRED` 时自动写入 `600000ms` 路由退避冷却。
 3. <b>3 卡片融合 UI 与 CSS Grid 行内配额手风琴</b>：主面板仅保留「会话思维签名」「通道与账号管理」「模型算力路由」三张核心卡片；每张账号卡片内部通过 CSS Grid（`grid-template-rows: 0fr <-> 1fr` 配合 `.account-quota-drawer-clip` 裁剪容器、`140ms cubic-bezier(0.2, 0, 0, 1)` 缓动）承载行内配额抽屉，消除传统 `content-visibility: allow-discrete` 折叠延迟并防止与报错抽屉视觉冲突。
 4. <b>独立多开实例（`+ 多开实例`）与双通道全链路硬隔离</b>：`oauth-launcher.mjs` 通过 `--user-data-dir=<path>` 实现 Chromium 实例目录隔离并保留主窗口 `writer_id`；OAuth 登录与删号归档按个人（`oauthTokensByEmail`）与 `GCP`（`gcpOAuthTokensByEmail`）物理分桶读写，`store.mjs` 并发落盘合并时校验通道类型、`savedAt` 与 `refresh_token` 轮换状态防止脏数据回滚。
 
