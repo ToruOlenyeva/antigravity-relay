@@ -733,6 +733,16 @@ export function isModelEntryRestrictedOrSunset(m) {
 /**
  * 解析上游 CloudCode / OAuth HTTP 错误与 loadCodeAssist 受限响应，完整保留 status、reason、validationUrl 等诊断信息
  */
+function isTrustedValidationUrl(rawUrl) {
+  try {
+    const u = new URL(String(rawUrl || "").trim());
+    if (u.protocol !== "https:") return false;
+    return /^(?:accounts|myaccount|support|one|payments|families)\.google\.com$/i.test(u.hostname);
+  } catch {
+    return false;
+  }
+}
+
 export function parseCloudCodeApiError(resp, endpoint = "") {
   if (!resp) return null;
   const errObj = Array.isArray(resp.data)
@@ -745,6 +755,7 @@ export function parseCloudCodeApiError(resp, endpoint = "") {
 
   let reason = "";
   let validationUrl = "";
+  let validationUrlFromStructured = false;
   let detailMessage = "";
   const helpLinks = [];
 
@@ -757,7 +768,10 @@ export function parseCloudCodeApiError(resp, endpoint = "") {
     if (meta) {
       if (!validationUrl) {
         const candUrl = String(meta.validation_url || meta.validationUrl || meta.appeal_url || meta.url || "").trim();
-        if (/^https?:\/\//i.test(candUrl)) validationUrl = candUrl;
+        if (/^https?:\/\//i.test(candUrl)) {
+          validationUrl = candUrl;
+          validationUrlFromStructured = true;
+        }
       }
       if (!detailMessage) {
         const metaMsg = String(meta.validation_error_message || meta.message || "").trim();
@@ -770,8 +784,9 @@ export function parseCloudCodeApiError(resp, endpoint = "") {
         const lDesc = String(lnk?.description || "").trim();
         if (/^https?:\/\//i.test(lUrl)) {
           helpLinks.push({ description: lDesc, url: lUrl });
-          if (!validationUrl && /accounts\.google\.com|myaccount\.google\.com|support\.google\.com|one\.google\.com/i.test(lUrl)) {
+          if (!validationUrl && isTrustedValidationUrl(lUrl)) {
             validationUrl = lUrl;
+            validationUrlFromStructured = true;
           }
         }
       }
@@ -783,7 +798,10 @@ export function parseCloudCodeApiError(resp, endpoint = "") {
     if (!reason && tierItem.reasonCode) reason = String(tierItem.reasonCode).trim();
     if (!detailMessage && tierItem.reasonMessage) detailMessage = String(tierItem.reasonMessage).trim();
     const vUrl = String(tierItem.validationUrl || "").trim();
-    if (!validationUrl && /^https?:\/\//i.test(vUrl)) validationUrl = vUrl;
+    if (!validationUrl && /^https?:\/\//i.test(vUrl)) {
+      validationUrl = vUrl;
+      validationUrlFromStructured = true;
+    }
   }
 
   const rawBodyMsg = String(
@@ -797,8 +815,15 @@ export function parseCloudCodeApiError(resp, endpoint = "") {
   ).trim();
 
   if (!validationUrl) {
-    const urlMatch = /https:\/\/[^\s"'<>]+/i.exec(`${detailMessage} ${rawBodyMsg}`);
-    if (urlMatch) validationUrl = urlMatch[0].replace(/[.,;)]+$/, "");
+    const urlGlobalRe = /https:\/\/[^\s"'<>]+/gi;
+    let urlMatch;
+    while ((urlMatch = urlGlobalRe.exec(`${detailMessage} ${rawBodyMsg}`)) !== null) {
+      const cleaned = urlMatch[0].replace(/[.,;)]+$/, "");
+      if (isTrustedValidationUrl(cleaned)) {
+        validationUrl = cleaned;
+        break;
+      }
+    }
   }
 
   if (!reason && /#3501|valid license/i.test(rawBodyMsg)) {
@@ -809,6 +834,7 @@ export function parseCloudCodeApiError(resp, endpoint = "") {
   let category = "upstream_error";
   if (status === 401 || /invalid_grant|UNAUTHENTICATED|invalid authentication/i.test(combined)) {
     category = "auth_expired";
+    if (!validationUrlFromStructured) validationUrl = "";
   } else if (/#3501|valid license/i.test(combined)) {
     category = "license_3501";
   } else if (/VALIDATION_REQUIRED|verify your account|validation_url/i.test(combined) || Boolean(validationUrl)) {

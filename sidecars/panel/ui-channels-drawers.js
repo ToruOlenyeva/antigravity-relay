@@ -973,7 +973,12 @@ function buildAccountCardElement(acc, activeEmail, activeGcp) {
     actionsRow.className = "channel-error-actions";
 
     const isValidationNeed = err.category === "validation_required" || /verify your account|VALIDATION_REQUIRED/i.test(`${err.reason || ""} ${msgText}`);
-    if (err.validationUrl) {
+    const hasActionableValidationUrl = Boolean(
+      err.validationUrl &&
+      err.category !== "auth_expired" &&
+      !/^https?:\/\/developers\.google\.com\b/i.test(err.validationUrl)
+    );
+    if (hasActionableValidationUrl) {
       const verifyBtn = document.createElement("button");
       verifyBtn.type = "button";
       verifyBtn.className = "small";

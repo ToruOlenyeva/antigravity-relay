@@ -9,10 +9,26 @@ const OAUTH_CLIENT_ID_RE = /^\d+-[\w-]+\.apps\.googleusercontent\.com$/;
 const OAUTH_CLIENT_SECRET_RE = /^GOCSPX-[\w-]+$/;
 
 const PE_ID_LEN_OP = Buffer.from([0x48, 0xc7, 0x40, 0x08]);
+const PE_SEC_LEN_OP = Buffer.from([0x48, 0xc7, 0x40, 0x18]);
 const PE_LEA_RIP_OP = Buffer.from([0x48, 0x8d, 0x0d]);
 const PE_BETWEEN_OP = Buffer.from([0x48, 0x89, 0x08, 0x48, 0xc7, 0x40, 0x18]);
+const RDATA_ID_RE = /\d{6,20}-[\w-]{16,64}\.apps\.googleusercontent\.com/g;
+const RDATA_SEC_RE = /GOCSPX-[\w-]{12,64}/g;
 
 let cachedNativeOAuthClients = null;
+
+function isRipRelLea(buf, pos) {
+  if (!buf || pos < 0 || pos + 7 > buf.length) return false;
+  const rex = buf[pos];
+  return (rex === 0x48 || rex === 0x4c) && buf[pos + 1] === 0x8d && (buf[pos + 2] & 0xc7) === 0x05;
+}
+
+function isStoreToRax(buf, pos) {
+  if (!buf || pos < 0 || pos + 3 > buf.length) return false;
+  const rex = buf[pos];
+  const modrm = buf[pos + 2];
+  return (rex === 0x48 || rex === 0x4c) && buf[pos + 1] === 0x89 && (modrm & 0xc7) === 0x00 && (modrm & 0x38) !== 0x20;
+}
 
 function resolveHomeDir() {
   const realEnv = String(process.env.AGY_REAL_USERPROFILE || "").trim();
@@ -47,17 +63,19 @@ export function parsePeTextAndRdata(headerBuf) {
   return text && rodata ? { text, rodata } : null;
 }
 
-function scanGoOAuthInitializerMatches(machineCode, textRva, rodata) {
+export function scanGoOAuthInitializerMatches(machineCode, textRva, rodata) {
   const matches = [];
   for (
     let i = machineCode.indexOf(PE_ID_LEN_OP);
     i >= 0 && i + 33 <= machineCode.length;
     i = machineCode.indexOf(PE_ID_LEN_OP, i + 1)
   ) {
+    // 兼容 <=2.37.0 (rcx) 与 2.38.0+ (rdx / 任意非 rsp 通用寄存器) 的 Go x64 字符串对初始化指令序列
     if (
-      !machineCode.subarray(i + 8, i + 11).equals(PE_LEA_RIP_OP) ||
-      !machineCode.subarray(i + 15, i + 22).equals(PE_BETWEEN_OP) ||
-      !machineCode.subarray(i + 26, i + 29).equals(PE_LEA_RIP_OP)
+      !isRipRelLea(machineCode, i + 8) ||
+      !isStoreToRax(machineCode, i + 15) ||
+      !machineCode.subarray(i + 18, i + 22).equals(PE_SEC_LEN_OP) ||
+      !isRipRelLea(machineCode, i + 26)
     ) {
       continue;
     }
@@ -81,6 +99,101 @@ function scanGoOAuthInitializerMatches(machineCode, textRva, rodata) {
   return matches;
 }
 
+function inferImmLenBeforeTextOffset(machineCode, textOff) {
+  const start = Math.max(0, textOff - 16);
+  for (let p = textOff - 4; p >= start; p -= 1) {
+    // 匹配 mov qword [reg+off], imm32 中常见的 len=35(0x23) 常量（范围 20..64）
+    if (machineCode[p] >= 20 && machineCode[p] <= 64 && machineCode[p + 1] === 0 && machineCode[p + 2] === 0 && machineCode[p + 3] === 0) {
+      if (p >= 3 && machineCode[p - 3] === 0x48 && machineCode[p - 2] === 0xc7) {
+        return machineCode[p];
+      }
+      if (p >= 4 && machineCode[p - 4] === 0x48 && machineCode[p - 3] === 0xc7) {
+        return machineCode[p];
+      }
+    }
+  }
+  return 35;
+}
+
+// Tier 2 兜底：若未来编译器重排结构体偏移或溢出栈变量，先收集 .rdata 中的 ID/Secret RVA，再在 .text 内按 RIP 相对寻址临近距离配对
+function scanGoRipRelativeProximityPairs(fd, machineCode, textRva, rodata) {
+  const idByRva = new Map();
+  const secByRva = new Map();
+  const chunkSize = 4 * 1024 * 1024;
+  const overlap = 4096;
+
+  for (let rel = 0; rel < rodata.size; rel += chunkSize - overlap) {
+    const len = Math.min(chunkSize, rodata.size - rel);
+    if (len <= 0) break;
+    const buf = Buffer.allocUnsafe(len);
+    const read = fs.readSync(fd, buf, 0, len, rodata.start + rel);
+    if (read <= 0) break;
+    const ascii = buf.subarray(0, read).toString("latin1");
+
+    RDATA_ID_RE.lastIndex = 0;
+    let idMatch;
+    while ((idMatch = RDATA_ID_RE.exec(ascii)) !== null) {
+      if (!OAUTH_CLIENT_ID_RE.test(idMatch[0])) continue;
+      const rva = rodata.rva + rel + idMatch.index;
+      if (!idByRva.has(rva)) idByRva.set(rva, idMatch[0]);
+    }
+
+    RDATA_SEC_RE.lastIndex = 0;
+    let secMatch;
+    while ((secMatch = RDATA_SEC_RE.exec(ascii)) !== null) {
+      const rva = rodata.rva + rel + secMatch.index;
+      if (!secByRva.has(rva)) {
+        secByRva.set(rva, ascii.slice(secMatch.index, secMatch.index + 64));
+      }
+    }
+    if (rel + len >= rodata.size) break;
+  }
+
+  if (idByRva.size === 0 || secByRva.size === 0) return [];
+
+  const textRefs = [];
+  for (let idx = machineCode.indexOf(0x8d, 1); idx > 0 && idx + 6 <= machineCode.length; idx = machineCode.indexOf(0x8d, idx + 1)) {
+    const pos = idx - 1;
+    if (!isRipRelLea(machineCode, pos)) continue;
+    const targetRva = textRva + (pos + 7) + machineCode.readInt32LE(pos + 3);
+    if (idByRva.has(targetRva)) {
+      textRefs.push({ pos, kind: "ID", rva: targetRva });
+    } else if (secByRva.has(targetRva)) {
+      textRefs.push({ pos, kind: "SEC", rva: targetRva });
+    }
+  }
+
+  const clients = new Map();
+  for (let i = 0; i < textRefs.length; i += 1) {
+    const ref = textRefs[i];
+    if (ref.kind !== "ID") continue;
+    let bestSec = null;
+    let bestDist = 2049;
+    for (let j = 0; j < textRefs.length; j += 1) {
+      const cand = textRefs[j];
+      if (cand.kind !== "SEC") continue;
+      const dist = Math.abs(cand.pos - ref.pos);
+      if (dist < bestDist) {
+        bestDist = dist;
+        bestSec = cand;
+      }
+    }
+    if (!bestSec) continue;
+    const rawSec = secByRva.get(bestSec.rva) || "";
+    const inferredLen = inferImmLenBeforeTextOffset(machineCode, bestSec.pos);
+    let secret = rawSec.slice(0, inferredLen);
+    if (!OAUTH_CLIENT_SECRET_RE.test(secret)) {
+      const m = /^GOCSPX-[A-Za-z0-9_-]{12,64}/.exec(rawSec);
+      secret = m ? m[0] : "";
+    }
+    const clientId = idByRva.get(ref.rva);
+    if (clientId && OAUTH_CLIENT_SECRET_RE.test(secret)) {
+      clients.set(clientId, { clientId, clientSecret: secret });
+    }
+  }
+  return Array.from(clients.values()).reverse();
+}
+
 function fallbackScanRdataPairs(fd, rodata) {
   const clients = new Map();
   const chunkSize = 2 * 1024 * 1024;
@@ -98,7 +211,10 @@ function fallbackScanRdataPairs(fd, rodata) {
     secretGlobalRe.lastIndex = 0;
     let secMatch;
     while ((secMatch = secretGlobalRe.exec(ascii)) !== null) {
-      const secret = secMatch[0];
+      let secret = secMatch[0];
+      if (secret.length > 35 && /^GOCSPX-[A-Za-z0-9_-]{28}/.test(secret)) {
+        secret = secret.slice(0, 35);
+      }
       if (!OAUTH_CLIENT_SECRET_RE.test(secret)) continue;
       const winStart = Math.max(0, secMatch.index - 4096);
       const winEnd = Math.min(ascii.length, secMatch.index + secret.length + 4096);
@@ -141,7 +257,8 @@ export function extractNativeOAuthClientsFromFileSync(filePath) {
       offset += n;
     }
 
-    const matches = scanGoOAuthInitializerMatches(textBuf.subarray(0, offset), text.rva, rodata);
+    const machineCode = textBuf.subarray(0, offset);
+    const matches = scanGoOAuthInitializerMatches(machineCode, text.rva, rodata);
     const clients = new Map();
     for (const m of matches) {
       const idBuf = Buffer.allocUnsafe(m.idLen);
@@ -158,6 +275,10 @@ export function extractNativeOAuthClientsFromFileSync(filePath) {
 
     if (clients.size > 0) {
       return Array.from(clients.values()).reverse();
+    }
+    const textProxClients = scanGoRipRelativeProximityPairs(fd, machineCode, text.rva, rodata);
+    if (textProxClients.length > 0) {
+      return textProxClients;
     }
     return fallbackScanRdataPairs(fd, rodata);
   } catch {

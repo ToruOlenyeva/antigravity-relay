@@ -502,19 +502,26 @@ async function captureCurrentAccount() {
 }
 
 async function startIsolatedBrowserLogin(opts = {}) {
+  const t = I18N[currentLang];
   try {
     const res = await fetch("/api/start-oauth-login", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(opts || {})
     });
-    const data = await res.json();
-    if (data.snapshot) {
+    const data = await res.json().catch(() => ({}));
+    if (data?.snapshot) {
       state = data.snapshot;
       renderAll();
     }
-    showToast(I18N[currentLang].toastOAuthStarted);
-  } catch (e) {}
+    if (!res.ok || data?.success === false || data?.error) {
+      showToast(`${t.toastOAuthStartFailed || "无法启动浏览器登录："}${data?.error || `HTTP ${res.status}`}`);
+      return;
+    }
+    showToast(t.toastOAuthStarted);
+  } catch (e) {
+    showToast(`${t.toastOAuthStartFailed || "无法启动浏览器登录："}${e?.message || "network error"}`);
+  }
 }
 
 async function openExternalVerificationUrl(url) {
