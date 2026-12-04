@@ -20,7 +20,8 @@ import {
   isOrchestratorModelLabelOrId,
   resolveUnderlyingModelFamilyForOrchestrator,
   getPersonalAccountTierKey,
-  parseTierRouteSpec
+  parseTierRouteSpec,
+  getActiveQuotaExhaustedEntry
 } from "./quota-probe.mjs";
 
 export { parseTierRouteSpec };
@@ -350,6 +351,7 @@ export function selectBestPersonalRouteCandidate(baseFamily, cfg, excludedIds = 
           const fallbackGroup = findQuotaGroupForModel(poolQuota.quotaGroups || [], targetLower, null);
           if (!fallbackGroup) continue;
         }
+        if (getActiveQuotaExhaustedEntry(acc, baseFamily, matched)) continue;
 
         const dual = extractModelDualQuota(poolQuota, matched, baseFamily);
         if (dual.weeklyPct <= 0 || dual.fiveHourPct <= 0) continue;
@@ -452,6 +454,7 @@ export function selectPinnedPersonalAccountCandidate(pinnedAcc, baseFamily, cfg,
       return Array.isArray(m.variantIds) && m.variantIds.some((v) => String(v).toLowerCase() === targetLower);
     });
     if (!matched && targetLower) return null;
+    if (getActiveQuotaExhaustedEntry(pinnedAcc, baseFamily, matched)) return null;
     const dual = extractModelDualQuota(poolQuota, matched, baseFamily);
     if (dual.weeklyPct <= 0 || dual.fiveHourPct <= 0) return null;
     return {
@@ -571,8 +574,53 @@ export async function getValidPersonalAccessToken(cfg, targetAcc) {
   return isAlreadyExpired && !accessToken ? "" : accessToken;
 }
 
+function lookupRouteEntryForKey(routeMap, candidateKey) {
+  if (!routeMap || !candidateKey) return null;
+  const clean = String(candidateKey).trim();
+  const lower = clean.toLowerCase();
+  const norm = lower.replace(/[-_\s]+/g, " ").trim();
+  if (routeMap[clean]) return { key: clean, routeSpec: routeMap[clean] };
+  if (routeMap[lower]) return { key: lower, routeSpec: routeMap[lower] };
+  for (const [k, v] of Object.entries(routeMap)) {
+    const kl = String(k || "").trim().toLowerCase();
+    if (kl === lower || kl.replace(/[-_\s]+/g, " ").trim() === norm) {
+      return { key: k, routeSpec: v };
+    }
+  }
+  return null;
+}
+
+function stripInternalHelperSuffix(rawModelStr) {
+  let s = String(rawModelStr || "").trim();
+  s = s.replace(/(?:[-_\s]+(?:sonar|helper|eval|check|guard|router|classifier|summarizer|title|autocomplete|tab|inline))+$/i, "");
+  s = s.replace(/(?:[-_\s]+tiered)?(?:[-_\s]+(?:xhigh|high|medium|low|fast|thinking))+$/i, "");
+  return s.trim();
+}
+
+function isModelVisibleInAnyAccount(cfg, rawModel, baseFamily) {
+  const needles = new Set(
+    [rawModel, baseFamily]
+      .map((x) => String(x || "").trim().toLowerCase())
+      .filter(Boolean)
+  );
+  for (const acc of Object.values(cfg?.accounts || {})) {
+    const lists = [acc?.cachedQuota?.availableModels, acc?.cachedQuotaByPool?.daily?.availableModels];
+    for (const list of lists) {
+      for (const m of (list || [])) {
+        const lbl = String(m?.modelId || m?.label || "").trim().toLowerCase();
+        if (needles.has(lbl)) return true;
+        if (Array.isArray(m?.variantIds) && m.variantIds.some((v) => needles.has(String(v).trim().toLowerCase()))) {
+          return true;
+        }
+      }
+    }
+  }
+  return false;
+}
+
 /**
- * 解析内部隐藏辅助模型（如 gemini-3.5-flash-lite）的路由目标与配额族，避免未入表后台请求漏入 follow_current 偷扣当前号额度。
+ * 解析内部隐藏辅助模型（如 gemini-3.5-flash-lite、gemini-4-hydrogen-sonar 等）的路由目标与配额族，
+ * 自动继承对应基座模型策略或非 follow_current 池路由，避免漏入 follow_current 偷扣当前主号额度。
  */
 export function resolveInternalHelperRoute(rawModel, baseFamily, cfg) {
   const routeMap = cfg?.routing?.models || {};
@@ -587,6 +635,31 @@ export function resolveInternalHelperRoute(rawModel, baseFamily, cfg) {
     return { routeSpec: explicit, routingFamily: fam || raw, isInternalHelper: false };
   }
 
+  const strippedRaw = stripInternalHelperSuffix(raw);
+  if (strippedRaw && strippedRaw.toLowerCase() !== rawLower) {
+    const resolvedBase = resolveBaseModelFamilyFromId(strippedRaw, cfg) || strippedRaw;
+    const inheritedEntry =
+      lookupRouteEntryForKey(routeMap, resolvedBase) ||
+      lookupRouteEntryForKey(routeMap, strippedRaw);
+    if (inheritedEntry) {
+      return {
+        routeSpec: inheritedEntry.routeSpec,
+        routingFamily: inheritedEntry.key,
+        isInternalHelper: true
+      };
+    }
+    const nonFollowKey = routeMap["Gemini 4 Hydrogen"]
+      ? "Gemini 4 Hydrogen"
+      : (routeMap["Gemini 3.8 Flash"] ? "Gemini 3.8 Flash" : "");
+    if (nonFollowKey && routeMap[nonFollowKey] !== "follow_current") {
+      return {
+        routeSpec: routeMap[nonFollowKey],
+        routingFamily: nonFollowKey,
+        isInternalHelper: true
+      };
+    }
+  }
+
   const isFlashHelper =
     /^gemini[-_\s0-9.]*(?:flash|lite)/i.test(rawLower) ||
     /^gemini[-_\s0-9.]*(?:flash|lite)/i.test(famLower);
@@ -596,6 +669,21 @@ export function resolveInternalHelperRoute(rawModel, baseFamily, cfg) {
     return {
       routeSpec,
       routingFamily: "Gemini 3.8 Flash",
+      isInternalHelper: true
+    };
+  }
+
+  const hasNonFollowRouting = Object.values(routeMap).some((v) => v && v !== "follow_current");
+  const isUnknownHiddenHelper =
+    Boolean(raw) &&
+    hasNonFollowRouting &&
+    (/[-_\s](?:sonar|helper|eval|check|guard|router|classifier|summarizer|title|autocomplete)\b/i.test(rawLower) ||
+      !isModelVisibleInAnyAccount(cfg, raw, fam));
+  if (isUnknownHiddenHelper) {
+    const fallbackRoute = routeMap["Gemini 4 Hydrogen"] || routeMap["Gemini 3.8 Flash"] || "auto_poll";
+    return {
+      routeSpec: (fallbackRoute && fallbackRoute !== "follow_current") ? fallbackRoute : "auto_poll",
+      routingFamily: "Gemini 4 Hydrogen",
       isInternalHelper: true
     };
   }

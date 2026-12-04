@@ -31,7 +31,9 @@ import {
   resolveFamilyForCloudSlug,
   parseCloudCodeApiError,
   parseTierRouteSpec,
-  getPersonalAccountTierKey
+  getPersonalAccountTierKey,
+  parseQuotaExhaustedResetMs,
+  applyQuotaExhaustedOverridesToQuota
 } from "./quota-probe.mjs";
 import {
   isGcpThoughtSignature,
@@ -802,34 +804,144 @@ export async function proxyCloudCodeRequest(req, res, rawBodyBuf, opts = null) {
               });
               return;
             }
+            if (upRes.statusCode === 429) {
+              const errChunks = [];
+              let errLen = 0;
+              upRes.on("data", (c) => {
+                if (errLen < 65536) {
+                  errChunks.push(c);
+                  errLen += c.length;
+                }
+              });
+              upRes.on("end", async () => {
+                const errBuf = Buffer.concat(errChunks);
+                const errObj = parseHttpErrorDetails(429, errBuf, upRes.headers["content-encoding"], reqUrl);
+                const errCombined = `${errObj?.reason || ""} ${errObj?.message || ""} ${errObj?.detailMessage || ""}`;
+                const isQuotaExhausted429 = /QUOTA_EXHAUSTED|Individual quota reached|quota reached|Resets in/i.test(errCombined);
+                let isLongQuotaExhausted = false;
+                if (isQuotaExhausted429) {
+                  const resetInfo = parseQuotaExhaustedResetMs(errCombined);
+                  const untilMs = resetInfo ? resetInfo.resetAtMs : (Date.now() + 600000);
+                  const resetTime = resetInfo ? resetInfo.resetTime : new Date(untilMs).toISOString();
+                  isLongQuotaExhausted = untilMs - Date.now() >= 600000;
+                  const familyKey = String(retryFamily || baseFamily || rawModel).trim().toLowerCase();
+                  if (familyKey) {
+                    if (!routedTargetAcc.quotaExhaustedByModel || typeof routedTargetAcc.quotaExhaustedByModel !== "object") {
+                      routedTargetAcc.quotaExhaustedByModel = {};
+                    }
+                    routedTargetAcc.quotaExhaustedByModel[familyKey] = {
+                      until: untilMs,
+                      resetTime,
+                      at: Date.now(),
+                      reason: errObj?.reason || "QUOTA_EXHAUSTED",
+                      message: String(errObj?.message || "").slice(0, 300)
+                    };
+                    applyQuotaExhaustedOverridesToQuota(routedTargetAcc, routedTargetAcc.cachedQuota);
+                    if (routedTargetAcc.cachedQuotaByPool?.[targetPool]) {
+                      applyQuotaExhaustedOverridesToQuota(routedTargetAcc, routedTargetAcc.cachedQuotaByPool[targetPool]);
+                    }
+                  }
+                  routedTargetAcc.routeBlockedReason = "";
+                  const list = Array.isArray(cfg.__meta__?.recentProxyErrors) ? cfg.__meta__.recentProxyErrors : [];
+                  list.unshift({
+                    at: new Date().toISOString(),
+                    statusCode: 429,
+                    endpoint: reqUrl,
+                    rawModel,
+                    mappedModel: parsedBodyJson?.model || rawModel,
+                    baseFamily,
+                    routeSpec,
+                    targetChannelId: routedTargetAcc.id,
+                    targetEmail: routedTargetAcc.email,
+                    targetPool,
+                    reason: errObj?.reason || "QUOTA_EXHAUSTED",
+                    category: "quota_exhausted",
+                    validationUrl: "",
+                    message: String(errObj?.message || "HTTP 429: QUOTA_EXHAUSTED").slice(0, 600)
+                  });
+                  if (!cfg.__meta__ || typeof cfg.__meta__ !== "object") cfg.__meta__ = {};
+                  cfg.__meta__.recentProxyErrors = list.slice(0, 15);
+                  writeRelayConfig(cfg);
+                  excludedIds.add(routedTargetAcc.id);
+                }
+                excludedIds.add(`${routedTargetAcc.id}@${targetPool}`);
+                const altPool = targetPool === "prod" ? "daily" : "prod";
+                const hasExplicitPoolLock = typeof routeSpec === "string" &&
+                  routeSpec.startsWith("account:") &&
+                  routeSpec.indexOf("#") >= 0 &&
+                  routeSpec.indexOf("@", routeSpec.indexOf("#")) >= 0;
+                const hasNextCandidate = (routeSpec === "auto_poll" || Boolean(targetTierKey))
+                  ? Boolean(selectBestPersonalRouteCandidate(retryFamily, cfg, excludedIds, tierSelectOpts))
+                  : (pinnedCandidateAcc && allowTierFallback
+                      ? Boolean(
+                          selectPinnedPersonalAccountCandidate(pinnedCandidateAcc, retryFamily, cfg, excludedIds, {
+                            explicitPool: pinnedExplicitPool,
+                            allowFallback: true
+                          })
+                        )
+                      : (!isQuotaExhausted429 && !hasExplicitPoolLock && !excludedIds.has(`${routedTargetAcc.id}@${altPool}`)));
+                if (hasNextCandidate) {
+                  if (!isLongQuotaExhausted) {
+                    setTimeout(() => {
+                      probeChannelQuotaSnapshot(routedTargetAcc.id).catch(() => {});
+                    }, 500);
+                  }
+                  executeUpstreamAttempt(attemptIdx + 1).then(resolve);
+                  return;
+                }
+                if (
+                  autoRetryEnabled &&
+                  !res.headersSent &&
+                  !clientAborted &&
+                  rateLimit429BackoffCount < RATE_LIMIT_429_BACKOFF_MS.length
+                ) {
+                  attemptSettled = true;
+                  const delayMs = parseRetryAfterMs(upRes.headers, RATE_LIMIT_429_BACKOFF_MS[rateLimit429BackoffCount++]);
+                  const canContinue = await sleepAbortable(delayMs);
+                  if (canContinue) {
+                    excludedIds.clear();
+                    executeUpstreamAttempt(0).then(resolve);
+                    return;
+                  }
+                  if (!res.headersSent && !res.writableEnded) {
+                    res.writeHead(429, { "Content-Type": "application/json" });
+                    res.end(JSON.stringify({ error: { code: 429, message: "Upstream 429 rate limit after client abort" } }));
+                  }
+                  resolve();
+                  return;
+                }
+                const respHeaders = {
+                  ...upRes.headers,
+                  "content-length": String(errBuf.length),
+                  "x-agy-routed-channel": routedTargetAcc?.id || "",
+                  "x-agy-routed-pool": targetPool || ""
+                };
+                delete respHeaders["transfer-encoding"];
+                delete respHeaders["Transfer-Encoding"];
+                res.writeHead(429, respHeaders);
+                res.end(errBuf);
+                resolve();
+              });
+              return;
+            }
             if (isHelperNotFoundRetry) {
               excludedIds.add(routedTargetAcc.id);
-            }
-            excludedIds.add(`${routedTargetAcc.id}@${targetPool}`);
-            const altPool = targetPool === "prod" ? "daily" : "prod";
-            const hasExplicitPoolLock = typeof routeSpec === "string" &&
-              routeSpec.startsWith("account:") &&
-              routeSpec.indexOf("#") >= 0 &&
-              routeSpec.indexOf("@", routeSpec.indexOf("#")) >= 0;
-            const hasNextCandidate = (routeSpec === "auto_poll" || Boolean(targetTierKey))
-              ? Boolean(selectBestPersonalRouteCandidate(retryFamily, cfg, excludedIds, tierSelectOpts))
-              : (pinnedCandidateAcc && allowTierFallback
-                  ? Boolean(
-                      selectPinnedPersonalAccountCandidate(pinnedCandidateAcc, retryFamily, cfg, excludedIds, {
-                        explicitPool: pinnedExplicitPool,
-                        allowFallback: true
-                      })
-                    )
-                  : (!isHelperNotFoundRetry && !hasExplicitPoolLock && !excludedIds.has(`${routedTargetAcc.id}@${altPool}`)));
-            if (hasNextCandidate) {
-              upRes.resume();
-              if (!isHelperNotFoundRetry) {
-                setTimeout(() => {
-                  probeChannelQuotaSnapshot(routedTargetAcc.id).catch(() => {});
-                }, 500);
+              excludedIds.add(`${routedTargetAcc.id}@${targetPool}`);
+              const hasNextCandidate = (routeSpec === "auto_poll" || Boolean(targetTierKey))
+                ? Boolean(selectBestPersonalRouteCandidate(retryFamily, cfg, excludedIds, tierSelectOpts))
+                : Boolean(
+                    pinnedCandidateAcc &&
+                    allowTierFallback &&
+                    selectPinnedPersonalAccountCandidate(pinnedCandidateAcc, retryFamily, cfg, excludedIds, {
+                      explicitPool: pinnedExplicitPool,
+                      allowFallback: true
+                    })
+                  );
+              if (hasNextCandidate) {
+                upRes.resume();
+                executeUpstreamAttempt(attemptIdx + 1).then(resolve);
+                return;
               }
-              executeUpstreamAttempt(attemptIdx + 1).then(resolve);
-              return;
             }
           }
 

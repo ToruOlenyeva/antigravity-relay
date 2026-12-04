@@ -139,6 +139,112 @@ function persistRefreshedPersonalTokens(cfg, acc, baseToken, isGcp) {
   writeRelayConfig(cfg);
 }
 
+export function parseQuotaExhaustedResetMs(text) {
+  const s = String(text || "");
+  if (!s) return null;
+  const now = Date.now();
+  const resMatch = /Resets in\s+((?:\d+\s*[dhms]\s*)+)/i.exec(s);
+  if (resMatch) {
+    let totalSec = 0;
+    for (const part of resMatch[1].matchAll(/(\d+)\s*([dhms])/gi)) {
+      const val = Number(part[1] || 0);
+      const unit = String(part[2] || "").toLowerCase();
+      if (unit === "d") totalSec += val * 86400;
+      else if (unit === "h") totalSec += val * 3600;
+      else if (unit === "m") totalSec += val * 60;
+      else if (unit === "s") totalSec += val;
+    }
+    if (totalSec > 0) {
+      const durationMs = totalSec * 1000;
+      const resetAtMs = now + durationMs;
+      return { durationMs, resetAtMs, resetTime: new Date(resetAtMs).toISOString() };
+    }
+  }
+  const delayMatch = /quotaResetDelay["':\s]+(\d+)s/i.exec(s);
+  if (delayMatch) {
+    const sec = Number(delayMatch[1] || 0);
+    if (sec > 0) {
+      const durationMs = sec * 1000;
+      const resetAtMs = now + durationMs;
+      return { durationMs, resetAtMs, resetTime: new Date(resetAtMs).toISOString() };
+    }
+  }
+  const tsMatch = /quotaResetTimeStamp["':\s]+([0-9T:\-.+Z]+)/i.exec(s);
+  if (tsMatch) {
+    const parsedMs = new Date(tsMatch[1]).getTime();
+    if (Number.isFinite(parsedMs) && parsedMs > now) {
+      return { durationMs: parsedMs - now, resetAtMs: parsedMs, resetTime: new Date(parsedMs).toISOString() };
+    }
+  }
+  return null;
+}
+
+export function getActiveQuotaExhaustedEntry(acc, baseFamily, matchedModel = null) {
+  const map = acc?.quotaExhaustedByModel;
+  if (!map || typeof map !== "object") return null;
+  const nowMs = Date.now();
+  const candidates = [];
+  const pushKey = (k) => {
+    const clean = String(k || "").trim().toLowerCase();
+    if (clean && !candidates.includes(clean)) candidates.push(clean);
+  };
+  pushKey(baseFamily);
+  pushKey(matchedModel?.modelId);
+  pushKey(matchedModel?.label);
+  for (const [k, entry] of Object.entries(map)) {
+    if (!entry || Number(entry.until || 0) <= nowMs) {
+      delete map[k];
+      continue;
+    }
+    if (candidates.includes(k.toLowerCase())) {
+      return entry;
+    }
+  }
+  if (Object.keys(map).length === 0) delete acc.quotaExhaustedByModel;
+  return null;
+}
+
+export function applyQuotaExhaustedOverridesToQuota(acc, quotaObj) {
+  const map = acc?.quotaExhaustedByModel;
+  if (!map || typeof map !== "object") return false;
+  const nowMs = Date.now();
+  const activeEntries = [];
+  for (const [k, entry] of Object.entries(map)) {
+    if (!entry || Number(entry.until || 0) <= nowMs) {
+      delete map[k];
+    } else {
+      activeEntries.push([k.toLowerCase(), entry]);
+    }
+  }
+  if (activeEntries.length === 0) {
+    delete acc.quotaExhaustedByModel;
+    return false;
+  }
+  const models = Array.isArray(quotaObj?.availableModels) ? quotaObj.availableModels : [];
+  let changed = false;
+  for (const m of models) {
+    if (!m || typeof m !== "object") continue;
+    const mId = String(m.modelId || m.label || "").trim().toLowerCase();
+    const mVars = Array.isArray(m.variantIds) ? m.variantIds.map((v) => String(v).trim().toLowerCase()) : [];
+    const hit = activeEntries.find(([k]) => k === mId || mVars.includes(k));
+    if (!hit) continue;
+    const entry = hit[1];
+    if (Number(m.remainingPct ?? 0) > 0 || Number(m.weeklyPct ?? 0) > 0 || Number(m.fiveHourPct ?? 0) > 0 || !m.exhaustedByProxy429) {
+      m.remainingPct = 0;
+      m.weeklyPct = 0;
+      m.fiveHourPct = 0;
+      if (entry.resetTime) {
+        m.resetTime = entry.resetTime;
+        m.weeklyResetTime = entry.resetTime;
+        m.fiveHourResetTime = entry.resetTime;
+      }
+      m.exhaustedByProxy429 = true;
+      changed = true;
+    }
+  }
+  return changed;
+}
+
 export function probeChannelQuotaSnapshot(channelId, opts = null) {
   const cleanCid = String(channelId || "").trim();
   if (!cleanCid) return Promise.resolve(null);
@@ -575,9 +681,10 @@ async function runProbeChannelQuotaSnapshot(channelId, opts = null) {
           delete acc.paidProRestricted;
         }
         if (tierChanged) {
-          // 账户真实等级发生变化（例如 Pro 过期降级为 Free）时，立即淘汰旧等级残留快照，绝不保留过期模型
+          // 账户真实等级发生变化（例如 Pro 过期降级为 Free）时，立即淘汰旧等级残留快照与 429 耗尽覆写，绝不保留过期状态
           acc.cachedQuota = null;
           acc.cachedQuotaByPool = {};
+          delete acc.quotaExhaustedByModel;
         } else {
           for (const quotaTarget of [acc.cachedQuota, acc.cachedQuotaByPool?.daily]) {
             if (quotaTarget && typeof quotaTarget === "object") {
@@ -633,6 +740,7 @@ async function runProbeChannelQuotaSnapshot(channelId, opts = null) {
       const chosenPrimary = nextByPool.daily || null;
       if (chosenPrimary) {
         acc.companionProjectId = finalCompPid;
+        applyQuotaExhaustedOverridesToQuota(acc, chosenPrimary);
         acc.cachedQuotaByPool = nextByPool;
         acc.cachedQuota = chosenPrimary;
         delete acc.lastProbeError;
