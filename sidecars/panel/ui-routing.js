@@ -246,7 +246,11 @@ function buildRouteOptionsList(modelObj = null, isGcpScope = false, currentSelec
       badgeType: badgeInfo.badgeType,
       badgeText: badgeInfo.badgeText,
       badgeSubText: badgeInfo.badgeSubText || "",
-      statusTag: (st && (st.exhausted || st.blocked)) ? (t.dropdownExhaustedTag || "已耗尽") : ""
+      statusTag: (st && st.blocked)
+        ? (typeof getCompactProbeErrorBadgeText === "function"
+            ? getCompactProbeErrorBadgeText(acc, t)
+            : (currentLang === "zh" ? "不可用" : "Unavailable"))
+        : ((st && st.exhausted) ? (t.dropdownExhaustedTag || "已耗尽") : "")
     });
   }
 
@@ -487,9 +491,22 @@ function isChannelTemporarilyBlockedUi(acc) {
   const nowMs = Date.now();
   const blockedUntil = Number(acc.routeBlockedUntil || 0);
   if (blockedUntil > nowMs) return true;
-  const errAt = Number(acc.lastProbeError?.at || 0);
-  const errMsg = String(acc.lastProbeError?.message || "");
-  return errAt > 0 && (nowMs - errAt) < 600000 && /#3501|valid license|\b401\b|\b403\b/i.test(errMsg);
+  const err = acc.lastProbeError;
+  if (!err || typeof err !== "object") return false;
+  const status = Number(err.status || 0);
+  const category = String(err.category || "").trim().toLowerCase();
+  if (
+    status === 401 ||
+    status === 403 ||
+    category === "validation_required" ||
+    category === "license_3501" ||
+    category === "auth_expired" ||
+    category === "region_restricted"
+  ) {
+    return true;
+  }
+  const combined = `${err.reason || ""} ${err.apiStatus || ""} ${err.message || ""}`;
+  return /#3501|valid license|VALIDATION_REQUIRED|verify your account|UNAUTHENTICATED|PERMISSION_DENIED|\b401\b|\b403\b/i.test(combined);
 }
 
 function selectAutoPollChannel(accounts, m, activeChannelId, thresholdPct = 5, opts = null) {
@@ -701,10 +718,18 @@ function evaluateRoutingRowDisplay(m, selectedRoute) {
       return { text: formatSingleAccountQuotaMetricsUi(st.dual, st.matched), statusLevel: "danger", pillText: "" };
     }
     const shortTarget = targetAcc.email.split("@")[0];
-    const resetNote = st.resetCountdown
+    const isBlockedOnly = Boolean(st.blocked && !st.exhausted);
+    const blockedReason = isBlockedOnly
+      ? (typeof getCompactProbeErrorBadgeText === "function"
+          ? getCompactProbeErrorBadgeText(targetAcc, t)
+          : (currentLang === "zh" ? "不可用" : "Unavailable"))
+      : "";
+    const resetNote = !isBlockedOnly && st.resetCountdown
       ? ` (${t.resetsInPrefix}${st.resetCountdown}${t.resetsInSuffix})`
       : "";
-    const baseExhausted = `${t.accSubExhaustedPrefix || "所选 "}${shortTarget}${t.accSubExhaustedMid || " 已耗尽"}${resetNote}`;
+    const baseExhausted = isBlockedOnly
+      ? `${t.accSubExhaustedPrefix || "所选 "}${shortTarget} ${blockedReason}`
+      : `${t.accSubExhaustedPrefix || "所选 "}${shortTarget}${t.accSubExhaustedMid || " 已耗尽"}${resetNote}`;
     if (allowFallback) {
       const fb = selectAutoPollChannel(accounts, m, activeChannelId, thresholdPct, {
         preferredTierKey: typeof getPersonalAccountTierKeyUi === "function" ? getPersonalAccountTierKeyUi(targetAcc) : "",
@@ -716,19 +741,25 @@ function evaluateRoutingRowDisplay(m, selectedRoute) {
         return {
           text: `${baseExhausted}${t.accSubFallbackArrow || " → 回退 "}${fbShort} · ${formatSingleAccountQuotaMetricsUi(fb.dual, fb.matched)}`,
           statusLevel: "warn",
-          pillText: t.pillAccExhaustedFallback || "所选账号已耗尽 · 已回退"
+          pillText: isBlockedOnly
+            ? (t.pillAccBlockedFallback || (currentLang === "zh" ? "所选账号受限 · 已回退" : "Account Restricted · Fallback"))
+            : (t.pillAccExhaustedFallback || "所选账号已耗尽 · 已回退")
         };
       }
       return {
         text: `${baseExhausted}${t.accSubPoolEmpty || " · 池内暂无其他可用额度"}`,
         statusLevel: "danger",
-        pillText: t.pillAccExhausted || "所选账号已耗尽"
+        pillText: isBlockedOnly
+          ? (t.pillAccBlocked || (currentLang === "zh" ? "所选账号受限" : "Account Restricted"))
+          : (t.pillAccExhausted || "所选账号已耗尽")
       };
     }
     return {
       text: `${baseExhausted}${t.accSubStrictOff || " · 自动回退已关闭"}`,
       statusLevel: "danger",
-      pillText: t.pillAccExhausted || "所选账号已耗尽"
+      pillText: isBlockedOnly
+        ? (t.pillAccBlocked || (currentLang === "zh" ? "所选账号受限" : "Account Restricted"))
+        : (t.pillAccExhausted || "所选账号已耗尽")
     };
   };
 

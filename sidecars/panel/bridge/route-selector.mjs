@@ -299,6 +299,34 @@ function getFallbackTierRank(acc) {
   return idx >= 0 ? idx : FALLBACK_TIER_ORDER.length;
 }
 
+/**
+ * 判断个人账号是否因凭据失效或账号级硬错误（如 401/403、需验证、无许可证、地区受限）被持续屏蔽。
+ * @param {object|null} acc 个人账号对象
+ * @param {number} [nowMs=Date.now()] 当前毫秒时间戳
+ * @returns {boolean} 是否应从自动轮询与指定路由中屏蔽
+ */
+export function isPersonalAccountRouteBlocked(acc, nowMs = Date.now()) {
+  if (!acc || acc.authExpired) return true;
+  const blockedUntil = Number(acc.routeBlockedUntil || 0);
+  if (blockedUntil > nowMs) return true;
+  const err = acc.lastProbeError;
+  if (!err || typeof err !== "object") return false;
+  const status = Number(err.status || 0);
+  const category = String(err.category || "").trim().toLowerCase();
+  if (
+    status === 401 ||
+    status === 403 ||
+    category === "validation_required" ||
+    category === "license_3501" ||
+    category === "auth_expired" ||
+    category === "region_restricted"
+  ) {
+    return true;
+  }
+  const combined = `${err.reason || ""} ${err.apiStatus || ""} ${err.message || ""}`;
+  return /#3501|valid license|VALIDATION_REQUIRED|verify your account|UNAUTHENTICATED|PERMISSION_DENIED|\b401\b|\b403\b/i.test(combined);
+}
+
 export function selectBestPersonalRouteCandidate(baseFamily, cfg, excludedIds = null, opts = null) {
   const accounts = Object.values(cfg?.accounts || {});
   const activeEmail = (cfg?.__meta__?.activeEmail || "").trim();
@@ -318,19 +346,12 @@ export function selectBestPersonalRouteCandidate(baseFamily, cfg, excludedIds = 
   const allowFallback = opts?.allowFallback !== false;
   const allowGroupFallback = Boolean(opts?.allowGroupFallback);
   const nowMs = Date.now();
-  const isTemporarilyBlocked = (acc) => {
-    const blockedUntil = Number(acc?.routeBlockedUntil || 0);
-    if (blockedUntil > nowMs) return true;
-    const errAt = Number(acc?.lastProbeError?.at || 0);
-    const errMsg = String(acc?.lastProbeError?.message || "");
-    return errAt > 0 && (nowMs - errAt) < 600000 && /#3501|valid license|\b401\b|\b403\b/i.test(errMsg);
-  };
 
   const collectAndRank = (tierFilterKey = "", { preferLowerTier = false } = {}) => {
     const candidates = [];
     for (const acc of accounts) {
       const isGcp = acc.channelType === "gcp" || Boolean(acc.gcpProjectId);
-      if (isGcp || acc.authExpired || excludeSet.has(acc.id) || isTemporarilyBlocked(acc)) continue;
+      if (isGcp || acc.authExpired || excludeSet.has(acc.id) || isPersonalAccountRouteBlocked(acc, nowMs)) continue;
       if (tierFilterKey && getPersonalAccountTierKey(acc) !== tierFilterKey) continue;
 
       for (const poolKey of poolsOrder) {
@@ -432,14 +453,7 @@ export function selectPinnedPersonalAccountCandidate(pinnedAcc, baseFamily, cfg,
   const targetLower = String(baseFamily || "").toLowerCase();
   const exSet = excludedIds instanceof Set ? excludedIds : new Set(Array.isArray(excludedIds) ? excludedIds : []);
   const nowMs = Date.now();
-  const blockedUntil = Number(pinnedAcc.routeBlockedUntil || 0);
-  const errAt = Number(pinnedAcc.lastProbeError?.at || 0);
-  const errMsg = String(pinnedAcc.lastProbeError?.message || "");
-  const isBlocked = Boolean(
-    pinnedAcc.authExpired ||
-    blockedUntil > nowMs ||
-    (errAt > 0 && (nowMs - errAt) < 600000 && /#3501|valid license|\b401\b|\b403\b/i.test(errMsg))
-  );
+  const isBlocked = isPersonalAccountRouteBlocked(pinnedAcc, nowMs);
 
   const checkPool = (poolKey) => {
     if (!poolKey || exSet.has(`${pinnedAcc.id}@${poolKey}`)) return null;
