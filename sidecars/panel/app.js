@@ -524,9 +524,36 @@ async function startIsolatedBrowserLogin(opts = {}) {
   }
 }
 
-async function openExternalVerificationUrl(url) {
+function buildAccountScopedGoogleUrl(rawUrl, email = "") {
+  const cleanUrl = String(rawUrl || "").trim();
+  const cleanEmail = String(email || "").trim();
+  if (!cleanUrl || !cleanEmail) return cleanUrl;
   try {
-    const cleanUrl = String(url || "").trim();
+    const parsed = new URL(cleanUrl);
+    if (parsed.protocol !== "https:") return cleanUrl;
+    const host = parsed.hostname.toLowerCase();
+    if (!/(^|\.)google\.com$/i.test(host)) return cleanUrl;
+    if (host === "accounts.google.com") {
+      if (!parsed.searchParams.has("authuser")) {
+        parsed.searchParams.set("authuser", cleanEmail);
+      }
+      return parsed.toString();
+    }
+    if (!parsed.searchParams.has("authuser")) {
+      parsed.searchParams.set("authuser", cleanEmail);
+    }
+    const chooser = new URL("https://accounts.google.com/AccountChooser");
+    chooser.searchParams.set("Email", cleanEmail);
+    chooser.searchParams.set("continue", parsed.toString());
+    return chooser.toString();
+  } catch {
+    return cleanUrl;
+  }
+}
+
+async function openExternalVerificationUrl(url, email = "") {
+  try {
+    const cleanUrl = buildAccountScopedGoogleUrl(url, email);
     if (!cleanUrl) return;
     const t = I18N[currentLang];
     const res = await fetch("/api/open-external-url", {

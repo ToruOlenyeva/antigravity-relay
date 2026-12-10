@@ -316,6 +316,7 @@ export function isPersonalAccountRouteBlocked(acc, nowMs = Date.now()) {
   if (
     status === 401 ||
     status === 403 ||
+    category === "age_verification_required" ||
     category === "validation_required" ||
     category === "license_3501" ||
     category === "auth_expired" ||
@@ -324,7 +325,7 @@ export function isPersonalAccountRouteBlocked(acc, nowMs = Date.now()) {
     return true;
   }
   const combined = `${err.reason || ""} ${err.apiStatus || ""} ${err.message || ""}`;
-  return /#3501|valid license|VALIDATION_REQUIRED|verify your account|UNAUTHENTICATED|PERMISSION_DENIED|\b401\b|\b403\b/i.test(combined);
+  return /#3501|valid license|RESTRICTED_AGE|VALIDATION_REQUIRED|verify your account|UNAUTHENTICATED|PERMISSION_DENIED|\b401\b|\b403\b/i.test(combined);
 }
 
 export function selectBestPersonalRouteCandidate(baseFamily, cfg, excludedIds = null, opts = null) {

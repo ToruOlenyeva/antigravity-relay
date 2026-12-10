@@ -498,6 +498,7 @@ function isChannelTemporarilyBlockedUi(acc) {
   if (
     status === 401 ||
     status === 403 ||
+    category === "age_verification_required" ||
     category === "validation_required" ||
     category === "license_3501" ||
     category === "auth_expired" ||
@@ -506,7 +507,7 @@ function isChannelTemporarilyBlockedUi(acc) {
     return true;
   }
   const combined = `${err.reason || ""} ${err.apiStatus || ""} ${err.message || ""}`;
-  return /#3501|valid license|VALIDATION_REQUIRED|verify your account|UNAUTHENTICATED|PERMISSION_DENIED|\b401\b|\b403\b/i.test(combined);
+  return /#3501|valid license|RESTRICTED_AGE|VALIDATION_REQUIRED|verify your account|UNAUTHENTICATED|PERMISSION_DENIED|\b401\b|\b403\b/i.test(combined);
 }
 
 function selectAutoPollChannel(accounts, m, activeChannelId, thresholdPct = 5, opts = null) {

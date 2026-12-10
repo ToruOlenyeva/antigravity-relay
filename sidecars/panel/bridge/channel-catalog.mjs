@@ -837,6 +837,10 @@ export function parseCloudCodeApiError(resp, endpoint = "") {
     if (!validationUrlFromStructured) validationUrl = "";
   } else if (/#3501|valid license/i.test(combined)) {
     category = "license_3501";
+  } else if (/RESTRICTED_AGE|verified your age|18 years old or older/i.test(combined)) {
+    category = "age_verification_required";
+    if (!reason) reason = "RESTRICTED_AGE";
+    if (!validationUrl) validationUrl = "https://myaccount.google.com/age-verification";
   } else if (/VALIDATION_REQUIRED|verify your account|validation_url/i.test(combined) || Boolean(validationUrl)) {
     category = "validation_required";
     if (!reason) reason = "VALIDATION_REQUIRED";

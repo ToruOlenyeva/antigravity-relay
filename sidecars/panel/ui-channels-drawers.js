@@ -660,7 +660,11 @@ function getCompactProbeErrorBadgeText(acc, t) {
   if (cat === "license_3501" || /#3501|valid license/i.test(msg)) {
     return t.licenseErrorBadge || "403 授权受限 (#3501)";
   }
-  if (cat === "validation_required" || /verify your account|VALIDATION_REQUIRED/i.test(`${err.reason || ""} ${msg}`)) {
+  if (
+    cat === "age_verification_required" ||
+    cat === "validation_required" ||
+    /RESTRICTED_AGE|verified your age|18 years old or older|verify your account|VALIDATION_REQUIRED/i.test(`${err.reason || ""} ${msg}`)
+  ) {
     return t.badgeVerifyRequired || "403 需验证";
   }
   if (cat === "api_disabled" || /SERVICE_DISABLED/i.test(`${err.reason || ""} ${msg}`)) {
@@ -845,6 +849,18 @@ function buildAccountCardElement(acc, activeEmail, activeGcp) {
     rightBadges.appendChild(editBtn);
   }
 
+  const errObjForSwitch = acc.lastProbeError && typeof acc.lastProbeError === "object" ? acc.lastProbeError : null;
+  const errCatForSwitch = String(errObjForSwitch?.category || "").trim().toLowerCase();
+  const isHardBlockedForSwitch = Boolean(
+    acc.authExpired ||
+    Number(errObjForSwitch?.status || 0) === 401 ||
+    Number(errObjForSwitch?.status || 0) === 403 ||
+    ["auth_expired", "license_3501", "age_verification_required", "validation_required", "region_or_eligibility", "region_restricted"].includes(errCatForSwitch) ||
+    /#3501|valid license|RESTRICTED_AGE|VALIDATION_REQUIRED|verify your account|UNAUTHENTICATED|PERMISSION_DENIED|\b401\b|\b403\b/i.test(
+      `${errObjForSwitch?.reason || ""} ${errObjForSwitch?.apiStatus || ""} ${errObjForSwitch?.message || ""}`
+    )
+  );
+
   const isSwitchingThis = Boolean(switchingAccountId && switchingAccountId === acc.id);
   const isEffectiveCurrent = isCurrent && !isSwitchingThis && !switchingAccountId;
 
@@ -861,7 +877,7 @@ function buildAccountCardElement(acc, activeEmail, activeGcp) {
     curTag.className = "badge";
     curTag.textContent = t.currentBadge;
     rightBadges.appendChild(curTag);
-  } else if (!isLockedByOtherWindow) {
+  } else if (!isLockedByOtherWindow && !isHardBlockedForSwitch) {
     const switchBtn = document.createElement("button");
     switchBtn.className = "small";
     switchBtn.disabled = Boolean(switchingAccountId);
@@ -972,31 +988,36 @@ function buildAccountCardElement(acc, activeEmail, activeGcp) {
     const actionsRow = document.createElement("div");
     actionsRow.className = "channel-error-actions";
 
+    const isAgeVerifyNeed = err.category === "age_verification_required" || /RESTRICTED_AGE|verified your age|18 years old or older/i.test(`${err.reason || ""} ${msgText}`);
     const isValidationNeed = err.category === "validation_required" || /verify your account|VALIDATION_REQUIRED/i.test(`${err.reason || ""} ${msgText}`);
     const hasActionableValidationUrl = Boolean(
       err.validationUrl &&
       err.category !== "auth_expired" &&
       !/^https?:\/\/developers\.google\.com\b/i.test(err.validationUrl)
     );
-    if (hasActionableValidationUrl) {
+    const effectiveValidationUrl = hasActionableValidationUrl
+      ? err.validationUrl
+      : (isAgeVerifyNeed ? "https://myaccount.google.com/age-verification" : "");
+    if (effectiveValidationUrl) {
       const verifyBtn = document.createElement("button");
       verifyBtn.type = "button";
       verifyBtn.className = "small";
       verifyBtn.textContent = t.btnOpenValidationUrl || "前往验证";
-      verifyBtn.onclick = () => openExternalVerificationUrl(err.validationUrl);
+      verifyBtn.onclick = () => openExternalVerificationUrl(effectiveValidationUrl, acc.email);
       actionsRow.appendChild(verifyBtn);
     } else if (isValidationNeed) {
       const secBtn = document.createElement("button");
       secBtn.type = "button";
       secBtn.className = "secondary small";
       secBtn.textContent = t.btnOpenAccountSecurity || "账号安全页";
-      secBtn.onclick = () => openExternalVerificationUrl("https://myaccount.google.com/security");
+      secBtn.onclick = () => openExternalVerificationUrl("https://myaccount.google.com/security", acc.email);
       actionsRow.appendChild(secBtn);
     }
 
     const needsRelogin = Boolean(
       acc.authExpired ||
       err.category === "auth_expired" ||
+      isAgeVerifyNeed ||
       isValidationNeed ||
       err.category === "license_3501" ||
       Number(err.status) === 401 ||
