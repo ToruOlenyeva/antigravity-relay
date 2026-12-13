@@ -33,7 +33,9 @@ import {
   parseTierRouteSpec,
   getPersonalAccountTierKey,
   parseQuotaExhaustedResetMs,
-  applyQuotaExhaustedOverridesToQuota
+  applyQuotaExhaustedOverridesToQuota,
+  isArgonGatedLabelOrId,
+  findQuotaGroupForModel
 } from "./quota-probe.mjs";
 import {
   isGcpThoughtSignature,
@@ -405,8 +407,8 @@ export async function proxyCloudCodeRequest(req, res, rawBodyBuf, opts = null) {
   const targetTierKey = parseTierRouteSpec(routeSpec);
   const allowTierFallback = cfg.routing?.tierFallbackToAny !== false;
   const tierSelectOpts = targetTierKey
-    ? { preferredTierKey: targetTierKey, allowFallback: allowTierFallback }
-    : null;
+    ? { preferredTierKey: targetTierKey, allowFallback: allowTierFallback, ...(isInternalHelperModel ? { allowGroupFallback: true } : {}) }
+    : (isInternalHelperModel ? { allowGroupFallback: true } : null);
   let pinnedCandidateAcc = null;
   let pinnedExplicitPool = "";
   if (typeof routeSpec === "string" && routeSpec.startsWith("account:")) {
@@ -438,7 +440,10 @@ export async function proxyCloudCodeRequest(req, res, rawBodyBuf, opts = null) {
       if (routeSpec === "auto_poll" || targetTierKey) {
         let lastTokenFailedAcc = null;
         for (let tokTry = 0; tokTry < 6; tokTry++) {
-          const bestCand = selectBestPersonalRouteCandidate(effectiveFamily, cfg, excludedIds, tierSelectOpts);
+          let bestCand = selectBestPersonalRouteCandidate(effectiveFamily, cfg, excludedIds, tierSelectOpts);
+          if (!bestCand && (!targetTierKey || allowTierFallback) && !tierSelectOpts?.allowGroupFallback && !isArgonGatedLabelOrId(effectiveFamily)) {
+            bestCand = selectBestPersonalRouteCandidate(effectiveFamily, cfg, excludedIds, { ...(tierSelectOpts || {}), allowGroupFallback: true });
+          }
           let candAcc = null;
           let candPool = defaultPool;
           const canUseActiveAsLastResort = Boolean(
@@ -1018,17 +1023,34 @@ export async function proxyCloudCodeRequest(req, res, rawBodyBuf, opts = null) {
                   for (const [mKey, mObj] of Object.entries(respJson.models)) {
                     if (!mObj || typeof mObj !== "object" || /disabled$/i.test(mKey)) continue;
                     const mFamily = resolveBaseModelFamilyFromId(mKey, cfg);
-                    const rSpec = routeMap[mFamily] || routeMap[mKey] || "follow_current";
+                    const mResolved = resolveInternalHelperRoute(mKey, mFamily, cfg);
+                    const mEffectiveFamily = mResolved.routingFamily || mFamily || mKey;
+                    const rSpec = mResolved.routeSpec;
                     const rTierKey = parseTierRouteSpec(rSpec);
                     let tAcc = null;
                     let tPool = curPool;
                     if (rSpec === "auto_poll" || rTierKey) {
-                      const bestCand = selectBestPersonalRouteCandidate(
-                        mFamily,
+                      const selectOpts = rTierKey
+                        ? {
+                            preferredTierKey: rTierKey,
+                            allowFallback: allowTierFallback,
+                            ...(mResolved.isInternalHelper ? { allowGroupFallback: true } : {})
+                          }
+                        : (mResolved.isInternalHelper ? { allowGroupFallback: true } : null);
+                      let bestCand = selectBestPersonalRouteCandidate(
+                        mEffectiveFamily,
                         cfg,
                         null,
-                        rTierKey ? { preferredTierKey: rTierKey, allowFallback: allowTierFallback } : null
+                        selectOpts
                       );
+                      if (!bestCand && (!rTierKey || allowTierFallback) && !selectOpts?.allowGroupFallback && !isArgonGatedLabelOrId(mEffectiveFamily)) {
+                        bestCand = selectBestPersonalRouteCandidate(
+                          mEffectiveFamily,
+                          cfg,
+                          null,
+                          { ...(selectOpts || {}), allowGroupFallback: true }
+                        );
+                      }
                       if (bestCand) {
                         tAcc = bestCand.acc;
                         tPool = bestCand.pool;
@@ -1042,7 +1064,7 @@ export async function proxyCloudCodeRequest(req, res, rawBodyBuf, opts = null) {
                       const refAcc = cfg.accounts?.[refId] || (!refId.includes("#") ? cfg.accounts?.[`${refId}#personal`] : null);
                       const normExpPool = expPool ? normalizePersonalQuotaPool(expPool) : "";
                       if (refAcc && allowTierFallback) {
-                        const resolvedPinned = selectPinnedPersonalAccountCandidate(refAcc, mFamily, cfg, null, {
+                        const resolvedPinned = selectPinnedPersonalAccountCandidate(refAcc, mEffectiveFamily, cfg, null, {
                           explicitPool: normExpPool,
                           allowFallback: true
                         });
@@ -1054,16 +1076,34 @@ export async function proxyCloudCodeRequest(req, res, rawBodyBuf, opts = null) {
                         tAcc = refAcc;
                         if (normExpPool) tPool = normExpPool;
                       }
+                    } else if (
+                      rSpec === "follow_current" &&
+                      cfg.routing?.autoRelayOnLowQuota !== false &&
+                      activePersonalAcc &&
+                      isPersonalAccountLowQuotaForModel(activePersonalAcc, mEffectiveFamily, curPool, cfg)
+                    ) {
+                      const relayCand = selectBestPersonalRouteCandidate(mEffectiveFamily, cfg, null, { allowGroupFallback: true });
+                      if (relayCand && relayCand.acc.id !== activePersonalAcc.id) {
+                        tAcc = relayCand.acc;
+                        tPool = relayCand.pool;
+                      }
                     }
                     if (tAcc && tAcc.channelType !== "gcp" && !tAcc.gcpProjectId) {
                       const curFraction = mObj.quotaInfo?.remainingFraction !== undefined
                         ? Number(mObj.quotaInfo.remainingFraction)
                         : (mObj.quotaInfo?.resetTime ? 0 : 1);
-                      const snapModels = tAcc.cachedQuotaByPool?.[tPool]?.availableModels || tAcc.cachedQuota?.availableModels || [];
+                      const tQuota = tAcc.cachedQuotaByPool?.[tPool] || tAcc.cachedQuota;
+                      const snapModels = tQuota?.availableModels || [];
                       const matchedModel = snapModels.find(
-                        (item) => (item.modelId || item.label || "").toLowerCase() === mFamily.toLowerCase()
-                      );
-                      if (curFraction <= 0 && matchedModel && matchedModel.remainingPct > 0) {
+                        (item) => (item.modelId || item.label || "").toLowerCase() === mEffectiveFamily.toLowerCase()
+                      ) || null;
+                      const hasGroupMatch = Boolean(matchedModel || findQuotaGroupForModel(tQuota?.quotaGroups || [], mEffectiveFamily, null));
+                      const tDual = hasGroupMatch ? extractModelDualQuota(tQuota, matchedModel, mEffectiveFamily) : { weeklyPct: 0, fiveHourPct: 0 };
+                      if (
+                        curFraction <= 0 &&
+                        hasGroupMatch &&
+                        (matchedModel ? (matchedModel.remainingPct > 0 || (tDual.weeklyPct > 0 && tDual.fiveHourPct > 0)) : (tDual.weeklyPct > 0 && tDual.fiveHourPct > 0))
+                      ) {
                         if (!mObj.quotaInfo) mObj.quotaInfo = {};
                         mObj.quotaInfo.remainingFraction = 0.01;
                         modified = true;

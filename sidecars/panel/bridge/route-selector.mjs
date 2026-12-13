@@ -19,6 +19,7 @@ import {
   isGuessedOrchestratorSlug,
   isOrchestratorModelLabelOrId,
   resolveUnderlyingModelFamilyForOrchestrator,
+  isArgonGatedLabelOrId,
   getPersonalAccountTierKey,
   parseTierRouteSpec,
   getActiveQuotaExhaustedEntry
@@ -346,6 +347,9 @@ export function selectBestPersonalRouteCandidate(baseFamily, cfg, excludedIds = 
   const preferredTierKey = String(opts?.preferredTierKey || "").trim().toLowerCase();
   const allowFallback = opts?.allowFallback !== false;
   const allowGroupFallback = Boolean(opts?.allowGroupFallback);
+  const effectiveAllowGroupFallback =
+    allowGroupFallback ||
+    (Boolean(targetLower) && !isArgonGatedLabelOrId(baseFamily) && !isModelVisibleInAnyAccount(cfg, baseFamily, baseFamily));
   const nowMs = Date.now();
 
   const collectAndRank = (tierFilterKey = "", { preferLowerTier = false } = {}) => {
@@ -369,7 +373,7 @@ export function selectBestPersonalRouteCandidate(baseFamily, cfg, excludedIds = 
           return Array.isArray(m.variantIds) && m.variantIds.some((v) => String(v).toLowerCase() === targetLower);
         });
         if (!matched && targetLower) {
-          if (!allowGroupFallback) continue;
+          if (!effectiveAllowGroupFallback) continue;
           const fallbackGroup = findQuotaGroupForModel(poolQuota.quotaGroups || [], targetLower, null);
           if (!fallbackGroup) continue;
         }
@@ -633,6 +637,41 @@ function isModelVisibleInAnyAccount(cfg, rawModel, baseFamily) {
   return false;
 }
 
+function resolveActiveFlashRoutingFamily(cfg) {
+  if (isModelVisibleInAnyAccount(cfg, "Gemini 4 Hydrogen", "Gemini 4 Hydrogen")) {
+    return "Gemini 4 Hydrogen";
+  }
+  if (isModelVisibleInAnyAccount(cfg, "Gemini 3.8 Flash", "Gemini 3.8 Flash")) {
+    return "Gemini 3.8 Flash";
+  }
+  for (const acc of Object.values(cfg?.accounts || {})) {
+    const lists = [acc?.cachedQuota?.availableModels, acc?.cachedQuotaByPool?.daily?.availableModels];
+    for (const list of lists) {
+      for (const m of (list || [])) {
+        const lbl = stripModelVariantSuffix(String(m?.label || m?.modelId || "").trim());
+        if (lbl && /gemini.*(?:hydrogen|flash|lite)/i.test(lbl)) {
+          return lbl;
+        }
+      }
+    }
+  }
+  return "Gemini 4 Hydrogen";
+}
+
+function resolveFlashHelperRouteSpec(routeMap, activeFlashFamily) {
+  const candidates = [
+    routeMap?.[activeFlashFamily],
+    routeMap?.["Gemini 4 Hydrogen"],
+    routeMap?.["Gemini 3.8 Flash"]
+  ];
+  for (const spec of candidates) {
+    if (spec && spec !== "follow_current") {
+      return spec;
+    }
+  }
+  return "auto_poll";
+}
+
 /**
  * 解析内部隐藏辅助模型（如 gemini-3.5-flash-lite、gemini-4-hydrogen-sonar 等）的路由目标与配额族，
  * 自动继承对应基座模型策略或非 follow_current 池路由，避免漏入 follow_current 偷扣当前主号额度。
@@ -644,9 +683,29 @@ export function resolveInternalHelperRoute(rawModel, baseFamily, cfg) {
   const rawLower = raw.toLowerCase();
   const rawUpper = raw.toUpperCase();
   const famLower = fam.toLowerCase();
+  const activeFlashFamily = resolveActiveFlashRoutingFamily(cfg);
+  const isFlashLike =
+    /^gemini[-_\s0-9.]*(?:flash|lite)/i.test(rawLower) ||
+    /^gemini[-_\s0-9.]*(?:flash|lite)/i.test(famLower) ||
+    /flash[-_\s]*worker/i.test(rawLower);
 
   const explicit = routeMap[fam] || routeMap[raw] || routeMap[rawLower] || routeMap[rawUpper];
   if (explicit) {
+    const visibleInAccounts = isModelVisibleInAnyAccount(cfg, raw, fam);
+    if (!visibleInAccounts && isFlashLike) {
+      return {
+        routeSpec: resolveFlashHelperRouteSpec(routeMap, activeFlashFamily),
+        routingFamily: activeFlashFamily,
+        isInternalHelper: true
+      };
+    }
+    if (!visibleInAccounts && !isArgonGatedLabelOrId(fam || raw)) {
+      return {
+        routeSpec: (explicit !== "follow_current") ? explicit : "auto_poll",
+        routingFamily: fam || raw,
+        isInternalHelper: true
+      };
+    }
     return { routeSpec: explicit, routingFamily: fam || raw, isInternalHelper: false };
   }
 
@@ -656,34 +715,29 @@ export function resolveInternalHelperRoute(rawModel, baseFamily, cfg) {
     const inheritedEntry =
       lookupRouteEntryForKey(routeMap, resolvedBase) ||
       lookupRouteEntryForKey(routeMap, strippedRaw);
-    if (inheritedEntry) {
+    if (inheritedEntry && isModelVisibleInAnyAccount(cfg, resolvedBase, resolvedBase)) {
       return {
         routeSpec: inheritedEntry.routeSpec,
         routingFamily: inheritedEntry.key,
         isInternalHelper: true
       };
     }
-    const nonFollowKey = routeMap["Gemini 4 Hydrogen"]
-      ? "Gemini 4 Hydrogen"
-      : (routeMap["Gemini 3.8 Flash"] ? "Gemini 3.8 Flash" : "");
+    const nonFollowKey = routeMap[activeFlashFamily]
+      ? activeFlashFamily
+      : (routeMap["Gemini 4 Hydrogen"] ? "Gemini 4 Hydrogen" : (routeMap["Gemini 3.8 Flash"] ? "Gemini 3.8 Flash" : ""));
     if (nonFollowKey && routeMap[nonFollowKey] !== "follow_current") {
       return {
         routeSpec: routeMap[nonFollowKey],
-        routingFamily: nonFollowKey,
+        routingFamily: activeFlashFamily,
         isInternalHelper: true
       };
     }
   }
 
-  const isFlashHelper =
-    /^gemini[-_\s0-9.]*(?:flash|lite)/i.test(rawLower) ||
-    /^gemini[-_\s0-9.]*(?:flash|lite)/i.test(famLower);
-  if (isFlashHelper) {
-    const inherited = routeMap["Gemini 3.8 Flash"] || routeMap["Gemini 4 Hydrogen"] || "auto_poll";
-    const routeSpec = (inherited && inherited !== "follow_current") ? inherited : "auto_poll";
+  if (isFlashLike) {
     return {
-      routeSpec,
-      routingFamily: "Gemini 3.8 Flash",
+      routeSpec: resolveFlashHelperRouteSpec(routeMap, activeFlashFamily),
+      routingFamily: activeFlashFamily,
       isInternalHelper: true
     };
   }
@@ -695,10 +749,9 @@ export function resolveInternalHelperRoute(rawModel, baseFamily, cfg) {
     (/[-_\s](?:sonar|helper|eval|check|guard|router|classifier|summarizer|title|autocomplete)\b/i.test(rawLower) ||
       !isModelVisibleInAnyAccount(cfg, raw, fam));
   if (isUnknownHiddenHelper) {
-    const fallbackRoute = routeMap["Gemini 4 Hydrogen"] || routeMap["Gemini 3.8 Flash"] || "auto_poll";
     return {
-      routeSpec: (fallbackRoute && fallbackRoute !== "follow_current") ? fallbackRoute : "auto_poll",
-      routingFamily: "Gemini 4 Hydrogen",
+      routeSpec: resolveFlashHelperRouteSpec(routeMap, activeFlashFamily),
+      routingFamily: activeFlashFamily,
       isInternalHelper: true
     };
   }
