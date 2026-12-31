@@ -246,6 +246,18 @@ function getPersonalAccountTierKeyForHook(acc) {
   return "";
 }
 
+function canonicalizeModelFamilyForHook(str) {
+  const clean = String(str || "")
+    .replace(/\s*\((Low|Medium|High|XHigh|Extra\s*High|Extra|Max)\)\s*$/i, "")
+    .replace(/\s+(Low|Medium|High|XHigh|Extra\s*High|Max)\s*$/i, "")
+    .replace(/-(low|medium|high|xhigh|extra[-_]?high|max|extra)$/i, "")
+    .toLowerCase()
+    .replace(/[-_\s]+/g, " ")
+    .trim();
+  if (!clean) return "";
+  return clean.replace(/^gemini\s+4\s+(neon|carbon|hydrogen|helium|argon)\b/, "gemini $1");
+}
+
 function resolveBestAvailableChannelSpec(baseModelName, relayCfg, activeMeta = null, opts = null) {
   const accounts = Object.values(relayCfg?.accounts || {});
   if (accounts.length === 0) return null;
@@ -255,6 +267,7 @@ function resolveBestAvailableChannelSpec(baseModelName, relayCfg, activeMeta = n
   const poolOrder = ["daily"];
   const thresholdPct = Number(relayCfg?.routing?.lowQuotaThresholdPct ?? 5);
   const targetLower = (baseModelName || "").toLowerCase();
+  const targetCanon = canonicalizeModelFamilyForHook(baseModelName);
   const preferredTierKey = String(opts?.preferredTierKey || "").trim().toLowerCase();
   const allowFallback = opts?.allowFallback !== false;
   const excludeAccountId = String(opts?.excludeAccountId || "").trim();
@@ -274,8 +287,11 @@ function resolveBestAvailableChannelSpec(baseModelName, relayCfg, activeMeta = n
         const models = poolQuota.availableModels || [];
         const matched = models.find((m) => {
           const id = (m.modelId || m.label || "").toLowerCase();
-          if (id === targetLower) return true;
-          return Array.isArray(m.variantIds) && m.variantIds.some((v) => String(v).toLowerCase() === targetLower);
+          if (id === targetLower || (targetCanon && canonicalizeModelFamilyForHook(id) === targetCanon)) return true;
+          return Array.isArray(m.variantIds) && m.variantIds.some((v) => {
+            const vl = String(v).toLowerCase();
+            return vl === targetLower || (targetCanon && canonicalizeModelFamilyForHook(vl) === targetCanon);
+          });
         });
         if (!matched && targetLower) continue;
         const dual = extractModelDualQuotaForHook(poolQuota, matched, baseModelName);
@@ -348,6 +364,7 @@ function resolvePinnedOrFallbackChannelSpec(accId, explicitPool, baseModelName, 
   const preferredPool = "daily";
   const chosenPool = explicitPool ? explicitPool : preferredPool;
   const targetLower = String(baseModelName || "").toLowerCase();
+  const targetCanon = canonicalizeModelFamilyForHook(baseModelName);
 
   const checkPool = (poolKey) => {
     const poolQuota = acc?.cachedQuotaByPool?.[poolKey] || (poolKey === preferredPool ? acc?.cachedQuota : null);
@@ -355,8 +372,11 @@ function resolvePinnedOrFallbackChannelSpec(accId, explicitPool, baseModelName, 
     const models = poolQuota.availableModels || [];
     const matched = models.find((m) => {
       const id = (m.modelId || m.label || "").toLowerCase();
-      if (id === targetLower) return true;
-      return Array.isArray(m.variantIds) && m.variantIds.some((v) => String(v).toLowerCase() === targetLower);
+      if (id === targetLower || (targetCanon && canonicalizeModelFamilyForHook(id) === targetCanon)) return true;
+      return Array.isArray(m.variantIds) && m.variantIds.some((v) => {
+        const vl = String(v).toLowerCase();
+        return vl === targetLower || (targetCanon && canonicalizeModelFamilyForHook(vl) === targetCanon);
+      });
     });
     if (!matched && targetLower) return false;
     const dual = extractModelDualQuotaForHook(poolQuota, matched, baseModelName);
@@ -487,8 +507,8 @@ function hasLsDriftedToDirectCloudCodeUrlForHook(expectedProxyUrl = "") {
         : /http:\/\/127\.0\.0\.1:\d{4,5}\b/i.test(line);
       const isSetCloudCodeRpc = /procedure="[^"]*SetCloudCodeURL"/i.test(line);
       const isLocalProxyTraffic = normalizedExpected
-        ? line.includes(`URL: ${normalizedExpected}/v1internal:`)
-        : /URL:\s*http:\/\/127\.0\.0\.1:\d{4,5}\/v1internal:/i.test(line);
+        ? new RegExp(`URL:\\s*${normalizedExpected.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}/v1internal:(?:streamGenerateContent|generateContent|countTokens)\\b`, "i").test(line)
+        : /URL:\s*http:\/\/127\.0\.0\.1:\d{4,5}\/v1internal:(?:streamGenerateContent|generateContent|countTokens)\b/i.test(line);
       if ((hasSetUrl && hasLocalUrl) || isSetCloudCodeRpc || isLocalProxyTraffic) {
         lastLocalMountIdx = offset + line.length;
       }
@@ -503,6 +523,9 @@ function hasLsDriftedToDirectCloudCodeUrlForHook(expectedProxyUrl = "") {
         /dial tcp 127\.0\.0\.1:\d{4,5}:[^\r\n]*(?:connectex|connection refused|actively refused)/i.test(line) ||
         /SetCloudCodeURL[^\r\n]*https:\/\/(?:daily-|autopush-)?cloudcode-pa\.googleapis\.com/i.test(line) ||
         /\[AuthProvider\]\s*(?:SetProjectID|SetUserTier|RefreshToken|OnAuthStateChanged)/i.test(line) ||
+        /UseAICodeMendel\s+routing\s+switch\s+changed/i.test(line) ||
+        /Auth succeeded,\s*refreshing features/i.test(line) ||
+        /transport error\s*\(ResourceExhausted,\s*HTTP\s*429\)|RESOURCE_EXHAUSTED\s*\(code\s*429\)/i.test(line) ||
         /https:\/\/(?:daily-|autopush-)?cloudcode-pa\.googleapis\.com/i.test(line)
       ) {
         return true;
@@ -558,7 +581,7 @@ async function ensureLocalCloudCodeProxyMounted(lsTarget, relayCfg, instMeta = n
     Number(instMeta.cloudCodeProxyPid) === Number(lsTarget.pid || 0) &&
     instMeta.cloudCodeProxyUrl === proxyUrl &&
     syncedAgoMs >= 0 &&
-    syncedAgoMs < 120000
+    syncedAgoMs < 45000
   ) {
     return true;
   }
@@ -602,6 +625,7 @@ function normalizeBaseModelFamily(rawModelStr) {
   const lower = s.toLowerCase();
   if (/neon|m537/i.test(lower)) return "Gemini 4 Neon";
   if (/argon|orchestrator.*g1-pro|m417|m418|m419|m668/i.test(lower)) return "Gemini 4 Argon";
+  if (/helium|m556|m557|m558|m559/i.test(lower)) return "Gemini Helium";
   if (/hydrogen/i.test(lower)) return "Gemini 4 Hydrogen";
   if (/carbon/i.test(lower)) return "Gemini 4 Carbon";
   if (/3[._-\s]*8[._-\s]*flash|m420|m421|m422|m318|m319|m320/i.test(lower)) return "Gemini 3.8 Flash";
@@ -813,8 +837,20 @@ async function main() {
       const routeMap = isGcpMode
         ? (relayCfg.routing.gcpModels || {})
         : (relayCfg.routing.models || {});
-      // 优先以标准模型族名（如 "Gemini 4 Argon"）读取路由配置，防止旧小写变体键残留污染
-      const targetSpec = routeMap[baseModelName] || routeMap[modelName] || "follow_current";
+      // 优先以标准模型族名（如 "Gemini 4 Argon"）读取路由配置，兼容去 4 别名（如 "Gemini Neon" <-> "Gemini 4 Neon"）
+      let targetSpec = routeMap[baseModelName] || routeMap[modelName] || "";
+      if (!targetSpec && baseModelName) {
+        const baseCanon = canonicalizeModelFamilyForHook(baseModelName);
+        if (baseCanon) {
+          for (const [k, v] of Object.entries(routeMap)) {
+            if (canonicalizeModelFamilyForHook(k) === baseCanon && v) {
+              targetSpec = v;
+              break;
+            }
+          }
+        }
+      }
+      if (!targetSpec) targetSpec = "follow_current";
       if (targetSpec && targetSpec !== "follow_current") {
         await applyTargetRoute(targetSpec, relayCfg, baseModelName, modelName, activeMeta);
       } else {

@@ -24,6 +24,21 @@ export function stripModelVariantSuffix(rawLabel) {
     .trim();
 }
 
+export function canonicalizeModelFamilyForMatch(rawName) {
+  const clean = stripModelVariantSuffix(rawName)
+    .toLowerCase()
+    .replace(/[-_\s]+/g, " ")
+    .trim();
+  if (!clean) return "";
+  return clean.replace(/^gemini\s+4\s+(neon|carbon|hydrogen|helium|argon)\b/, "gemini $1");
+}
+
+export function isSameModelFamily(a, b) {
+  const ca = canonicalizeModelFamilyForMatch(a);
+  const cb = canonicalizeModelFamilyForMatch(b);
+  return Boolean(ca && cb && ca === cb);
+}
+
 export function deriveCloudCodeSlugFromLabel(rawLabel) {
   const clean = String(rawLabel || "").trim();
   if (!clean) return "";
@@ -153,19 +168,11 @@ export function resolveUnderlyingModelFamilyForOrchestrator(labelOrId, cfg = nul
     const inner = stripModelVariantSuffix(spacedMatch[1]);
     if (inner && !isOrchestratorModelLabelOrId(inner)) return inner;
   }
-  if (/^model_placeholder_m537$/i.test(stripped)) return "Gemini 4 Neon";
   if (/^model_placeholder_m668$|orchestrator.*g1-pro|^orchestrator-argon$/i.test(stripped)) {
     return "Gemini 4 Argon";
   }
-  const target = extractOrchestratorTarget(stripped);
+  const target = /^model_placeholder_m537$/i.test(stripped) ? "neon" : extractOrchestratorTarget(stripped);
   if (!target) return "";
-  if (/^neon$/i.test(target)) return "Gemini 4 Neon";
-  if (/^argon$/i.test(target)) return "Gemini 4 Argon";
-  if (/^hydrogen$/i.test(target)) return "Gemini 4 Hydrogen";
-  if (/^carbon$/i.test(target)) return "Gemini 4 Carbon";
-  if (/^(?:gemini\s*3\.8\s*)?flash$/i.test(target)) return "Gemini 3.8 Flash";
-  if (/^(?:claude\s*)?opus[\s._-]*5[._-]*5$/i.test(target)) return "Claude Opus 5.5";
-  if (/^(?:claude\s*)?sonnet[\s._-]*5[._-]*5$/i.test(target)) return "Claude Sonnet 5.5";
 
   const dynReg = cfg?.__meta__?.dynamicModelRegistry || globalThis.__agyDynamicModelRegistryRef || {};
   const catalog = Array.isArray(dynReg.clientCatalog) ? dynReg.clientCatalog : [];
@@ -189,6 +196,13 @@ export function resolveUnderlyingModelFamilyForOrchestrator(labelOrId, cfg = nul
       }
     }
   }
+  if (/^neon$/i.test(target)) return "Gemini Neon";
+  if (/^argon$/i.test(target)) return "Gemini 4 Argon";
+  if (/^hydrogen$/i.test(target)) return "Gemini Hydrogen";
+  if (/^carbon$/i.test(target)) return "Gemini Carbon";
+  if (/^(?:gemini\s*3\.8\s*)?flash$/i.test(target)) return "Gemini 3.8 Flash";
+  if (/^(?:claude\s*)?opus[\s._-]*5[._-]*5$/i.test(target)) return "Claude Opus 5.5";
+  if (/^(?:claude\s*)?sonnet[\s._-]*5[._-]*5$/i.test(target)) return "Claude Sonnet 5.5";
   return "";
 }
 
@@ -498,8 +512,12 @@ export function ensureDynamicModelRegistry(cfg) {
   reg.placeholderToFamily["model_placeholder_m668"] = "Gemini 4 Argon";
   reg.placeholderToFamily["gemini-pro-orchestrator-g1-pro"] = "Gemini 4 Argon";
   reg.placeholderToFamily["orchestrator-argon"] = "Gemini 4 Argon";
-  reg.placeholderToFamily["model_placeholder_m537"] = "Gemini 4 Neon";
-  reg.placeholderToFamily["gemini-pro-orchestrator-neon"] = "Gemini 4 Neon";
+  const neonCatalogEntry = reg.clientCatalog.find(
+    (item) => item?.label && !isOrchestratorModelLabelOrId(item.label) && matchesModelTargetTokens(item.label, "neon")
+  );
+  const neonFamily = neonCatalogEntry?.label ? stripModelVariantSuffix(neonCatalogEntry.label) : "Gemini 4 Neon";
+  reg.placeholderToFamily["model_placeholder_m537"] = neonFamily;
+  reg.placeholderToFamily["gemini-pro-orchestrator-neon"] = neonFamily;
 
   for (const routeBucket of [cfg?.routing?.models, cfg?.routing?.gcpModels]) {
     if (routeBucket && typeof routeBucket === "object") {

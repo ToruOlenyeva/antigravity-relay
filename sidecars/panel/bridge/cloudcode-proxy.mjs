@@ -35,7 +35,8 @@ import {
   parseQuotaExhaustedResetMs,
   applyQuotaExhaustedOverridesToQuota,
   isArgonGatedLabelOrId,
-  findQuotaGroupForModel
+  findQuotaGroupForModel,
+  isSameModelFamily
 } from "./quota-probe.mjs";
 import {
   isGcpThoughtSignature,
@@ -219,8 +220,8 @@ export function hasLsDriftedToDirectCloudCodeUrl(lsLogFile, expectedProxyUrl = "
         : /http:\/\/127\.0\.0\.1:\d{4,5}\b/i.test(line);
       const isSetCloudCodeRpc = /procedure="[^"]*SetCloudCodeURL"/i.test(line);
       const isLocalProxyTraffic = normalizedExpected
-        ? line.includes(`URL: ${normalizedExpected}/v1internal:`)
-        : /URL:\s*http:\/\/127\.0\.0\.1:\d{4,5}\/v1internal:/i.test(line);
+        ? new RegExp(`URL:\\s*${normalizedExpected.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}/v1internal:(?:streamGenerateContent|generateContent|countTokens)\\b`, "i").test(line)
+        : /URL:\s*http:\/\/127\.0\.0\.1:\d{4,5}\/v1internal:(?:streamGenerateContent|generateContent|countTokens)\b/i.test(line);
       if ((hasSetUrl && hasLocalUrl) || isSetCloudCodeRpc || isLocalProxyTraffic) {
         lastLocalMountIdx = offset + line.length;
       }
@@ -235,6 +236,9 @@ export function hasLsDriftedToDirectCloudCodeUrl(lsLogFile, expectedProxyUrl = "
         /dial tcp 127\.0\.0\.1:\d{4,5}:[^\r\n]*(?:connectex|connection refused|actively refused)/i.test(line) ||
         /SetCloudCodeURL[^\r\n]*https:\/\/(?:daily-|autopush-)?cloudcode-pa\.googleapis\.com/i.test(line) ||
         /\[AuthProvider\]\s*(?:SetProjectID|SetUserTier|RefreshToken|OnAuthStateChanged)/i.test(line) ||
+        /UseAICodeMendel\s+routing\s+switch\s+changed/i.test(line) ||
+        /Auth succeeded,\s*refreshing features/i.test(line) ||
+        /transport error\s*\(ResourceExhausted,\s*HTTP\s*429\)|RESOURCE_EXHAUSTED\s*\(code\s*429\)/i.test(line) ||
         /https:\/\/(?:daily-|autopush-)?cloudcode-pa\.googleapis\.com/i.test(line)
       ) {
         return true;
@@ -510,16 +514,18 @@ export async function proxyCloudCodeRequest(req, res, rawBodyBuf, opts = null) {
         } else {
           let chosenPool = pinnedExplicitPool || defaultPool;
           const chosenQuota = pinnedCandidateAcc.cachedQuotaByPool?.[chosenPool] || (chosenPool === defaultPool ? pinnedCandidateAcc.cachedQuota : null);
-          const matchedChosen = (chosenQuota?.availableModels || []).find(
-            (m) => (m.modelId || m.label || "").toLowerCase() === effectiveFamily.toLowerCase()
-          );
+          const matchedChosen = (chosenQuota?.availableModels || []).find((m) => {
+            const id = m.modelId || m.label || "";
+            return id.toLowerCase() === effectiveFamily.toLowerCase() || isSameModelFamily(id, effectiveFamily);
+          });
           const chosenDual = extractModelDualQuota(chosenQuota, matchedChosen, effectiveFamily);
           if (!pinnedExplicitPool && (chosenDual.weeklyPct <= 0 || chosenDual.fiveHourPct <= 0 || excludedIds.has(`${pinnedCandidateAcc.id}@${chosenPool}`))) {
             const altPool = chosenPool === "prod" ? "daily" : "prod";
             const altQuota = pinnedCandidateAcc.cachedQuotaByPool?.[altPool];
-            const matchedAlt = (altQuota?.availableModels || []).find(
-              (m) => (m.modelId || m.label || "").toLowerCase() === effectiveFamily.toLowerCase()
-            );
+            const matchedAlt = (altQuota?.availableModels || []).find((m) => {
+              const id = m.modelId || m.label || "";
+              return id.toLowerCase() === effectiveFamily.toLowerCase() || isSameModelFamily(id, effectiveFamily);
+            });
             const altDual = extractModelDualQuota(altQuota, matchedAlt, effectiveFamily);
             if (altDual.weeklyPct > 0 && altDual.fiveHourPct > 0 && !excludedIds.has(`${pinnedCandidateAcc.id}@${altPool}`)) {
               chosenPool = altPool;
@@ -1000,6 +1006,28 @@ export async function proxyCloudCodeRequest(req, res, rawBodyBuf, opts = null) {
               delete respHeaders["Transfer-Encoding"];
               res.writeHead(upRes.statusCode || 200, respHeaders);
               res.end(respBuf);
+              const isLiveGcpForLoad = Boolean(
+                instMeta?.lastAppliedGcpProject ||
+                (!ctx.isIsolatedInstance && cfg.__meta__?.lastAppliedGcpProject)
+              );
+              if (!isLiveGcpForLoad && hasActivePersonalRoutingConfig(cfg)) {
+                const nowMs = Date.now();
+                const lastSyncAt = Math.max(
+                  Number(instMeta?.cloudCodeProxySyncedAt || 0),
+                  Number(cfg.__meta__?.cloudCodeProxySyncedAt || 0)
+                );
+                if (
+                  nowMs - lastSyncAt > 8000 &&
+                  nowMs - Number(globalThis.__agyLastAutonomousLoadRemountAt || 0) > 15000
+                ) {
+                  globalThis.__agyLastAutonomousLoadRemountAt = nowMs;
+                  const remountUrl = getActiveCloudCodeProxyUrl(cfg);
+                  const remountTimer = setTimeout(() => {
+                    persistAndSyncProxyUrl(remountUrl, { force: true }).catch(() => {});
+                  }, 200);
+                  if (typeof remountTimer.unref === "function") remountTimer.unref();
+                }
+              }
               resolve();
             });
             return;
@@ -1094,9 +1122,10 @@ export async function proxyCloudCodeRequest(req, res, rawBodyBuf, opts = null) {
                         : (mObj.quotaInfo?.resetTime ? 0 : 1);
                       const tQuota = tAcc.cachedQuotaByPool?.[tPool] || tAcc.cachedQuota;
                       const snapModels = tQuota?.availableModels || [];
-                      const matchedModel = snapModels.find(
-                        (item) => (item.modelId || item.label || "").toLowerCase() === mEffectiveFamily.toLowerCase()
-                      ) || null;
+                      const matchedModel = snapModels.find((item) => {
+                        const itemId = item.modelId || item.label || "";
+                        return itemId.toLowerCase() === mEffectiveFamily.toLowerCase() || isSameModelFamily(itemId, mEffectiveFamily);
+                      }) || null;
                       const hasGroupMatch = Boolean(matchedModel || findQuotaGroupForModel(tQuota?.quotaGroups || [], mEffectiveFamily, null));
                       const tDual = hasGroupMatch ? extractModelDualQuota(tQuota, matchedModel, mEffectiveFamily) : { weeklyPct: 0, fiveHourPct: 0 };
                       if (
@@ -1314,7 +1343,8 @@ function isLocalProxyUrlListeningInProcess(proxyUrl) {
   return `http://127.0.0.1:${port}` === String(proxyUrl || "").trim();
 }
 
-async function persistAndSyncProxyUrl(proxyUrl) {
+async function persistAndSyncProxyUrl(proxyUrl, opts = {}) {
+  const force = Boolean(opts?.force);
   const effectiveUrl = String(proxyUrl || "").trim();
   if (!isValidLocalCloudCodeProxyUrl(effectiveUrl)) return;
   const alive = isLocalProxyUrlListeningInProcess(effectiveUrl) || (await verifyLocalCloudCodeProxyAlive(effectiveUrl));
@@ -1347,15 +1377,21 @@ async function persistAndSyncProxyUrl(proxyUrl) {
       changed = true;
     }
     const ls = discoverLanguageServer(false);
-    const syncedAgo = Date.now() - Number(instMeta.cloudCodeProxySyncedAt || 0);
+    const nowMs = Date.now();
+    const syncedAgo = nowMs - Number(instMeta.cloudCodeProxySyncedAt || 0);
     const driftedToDirect = isLocalProxy && hasLsDriftedToDirectCloudCodeUrl(ctx.lsLogFile, effectiveUrl);
+    const driftOnlyTrigger = Boolean(driftedToDirect && !force && !changed && prevPid === ls?.pid && syncedAgo >= 0 && syncedAgo <= 45000);
+    const driftDebounced = driftOnlyTrigger && (nowMs - Number(globalThis.__agyLastDriftRemountAt || 0) < 4000);
     const shouldCallRpc = Boolean(
       ls &&
       (isLocalProxy || (prevMode === "local_proxy" && prevPid === ls.pid)) &&
-      (changed || prevPid !== ls.pid || prevUrl !== desiredUrl || driftedToDirect || syncedAgo < 0 || syncedAgo > 120000)
+      (force || changed || prevPid !== ls.pid || prevUrl !== desiredUrl || (driftedToDirect && !driftDebounced) || syncedAgo < 0 || syncedAgo > 45000)
     );
     if (shouldCallRpc) {
       const nowSyncAt = Date.now();
+      if (driftedToDirect) {
+        globalThis.__agyLastDriftRemountAt = nowSyncAt;
+      }
       instMeta.cloudCodeProxyPid = ls.pid;
       instMeta.cloudCodeProxySyncedAt = nowSyncAt;
       if (!ctx.isIsolatedInstance) {
@@ -1438,11 +1474,6 @@ export function startCloudCodeUrlDriftWatchdog() {
   const timer = setInterval(async () => {
     try {
       const ctx = resolveCurrentInstanceContext();
-      if (!ctx?.lsLogFile || !fs.existsSync(ctx.lsLogFile)) return;
-      const st = fs.statSync(ctx.lsLogFile);
-      if (st.size === lastSize && st.mtimeMs === lastMtimeMs) return;
-      lastSize = st.size;
-      lastMtimeMs = st.mtimeMs;
       const cfg = readRelayConfig();
       const instMeta = getInstanceMeta(cfg, ctx);
       const isLiveGcp = Boolean(instMeta.lastAppliedGcpProject || (!ctx.isIsolatedInstance && cfg.__meta__?.lastAppliedGcpProject));
@@ -1455,11 +1486,26 @@ export function startCloudCodeUrlDriftWatchdog() {
         ensureCloudCodeProxyServer();
         return;
       }
-      if (hasLsDriftedToDirectCloudCodeUrl(ctx.lsLogFile, proxyUrl)) {
+      const syncedAt = Math.max(
+        Number(instMeta.cloudCodeProxySyncedAt || 0),
+        !ctx.isIsolatedInstance ? Number(cfg.__meta__?.cloudCodeProxySyncedAt || 0) : 0
+      );
+      const keepaliveDue = Date.now() - syncedAt > 45000;
+      let logChanged = false;
+      if (ctx?.lsLogFile && fs.existsSync(ctx.lsLogFile)) {
+        const st = fs.statSync(ctx.lsLogFile);
+        if (st.size !== lastSize || st.mtimeMs !== lastMtimeMs) {
+          lastSize = st.size;
+          lastMtimeMs = st.mtimeMs;
+          logChanged = true;
+        }
+      }
+      if (!logChanged && !keepaliveDue) return;
+      if (keepaliveDue || hasLsDriftedToDirectCloudCodeUrl(ctx.lsLogFile, proxyUrl)) {
         await persistAndSyncProxyUrl(proxyUrl);
       }
     } catch {}
-  }, 3000);
+  }, 2000);
   if (typeof timer.unref === "function") timer.unref();
 }
 

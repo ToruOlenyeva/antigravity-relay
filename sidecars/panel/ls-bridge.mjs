@@ -513,7 +513,7 @@ export async function fetchLiveSystemSnapshot(forceWinCred = false, opts = {}) {
         instMeta.cloudCodeProxyUrl !== targetUrl ||
         driftedToDirect ||
         lastProxySyncAgo < 0 ||
-        lastProxySyncAgo > 120000;
+        lastProxySyncAgo > 45000;
       if (needsProxySync) {
         if (!globalThis.__agyInflightProxySyncMap) globalThis.__agyInflightProxySyncMap = new Map();
         let syncPromise = globalThis.__agyInflightProxySyncMap.get(syncKey);

@@ -73,6 +73,16 @@ export const AGY_GCP_OAUTH_SCOPES = [
 ];
 export const AGY_AUTH_SUCCESS_URL = "https://antigravity.google/auth-success?app=antigravity";
 
+const WINCRED_UNIFIED_TARGET = "gemini:antigravity-unified";
+const WINCRED_UNIFIED_USER = "antigravity-unified";
+const WINCRED_LEGACY_TARGET = "gemini:antigravity";
+const WINCRED_LEGACY_USER = "antigravity";
+
+function buildUnifiedWinCredPayload(tokenObj) {
+  if (!tokenObj || typeof tokenObj !== "object") return tokenObj;
+  return { ...tokenObj, unified: true };
+}
+
 const WINCRED_CSHARP = `
 using System;
 using System.Runtime.InteropServices;
@@ -213,6 +223,77 @@ public class WinCred {
             }
         }
     }
+
+    public static bool WriteIsolatedDual(string tempUnifiedSecret, string tempLegacySecret, string restoreUnifiedSecret, string restoreLegacySecret, int[] suspendPids, int holdMs, string logPath) {
+        IntPtr[] handles = new IntPtr[suspendPids != null ? suspendPids.Length : 0];
+        try {
+            for (int i = 0; i < handles.Length; i++) {
+                if (suspendPids[i] > 0) {
+                    IntPtr h = OpenProcess(0x0800, false, suspendPids[i]);
+                    if (h != IntPtr.Zero) {
+                        NtSuspendProcess(h);
+                        handles[i] = h;
+                    }
+                }
+            }
+            long startLen = -1;
+            if (!string.IsNullOrEmpty(logPath) && System.IO.File.Exists(logPath)) {
+                try { startLen = new System.IO.FileInfo(logPath).Length; } catch { startLen = -1; }
+            }
+            bool okUnified = Write("gemini:antigravity-unified", "antigravity-unified", tempUnifiedSecret);
+            bool okLegacy = Write("gemini:antigravity", "antigravity", tempLegacySecret);
+            if (!okUnified && !okLegacy) return false;
+            int maxWait = holdMs > 0 ? holdMs : 5800;
+            if (startLen >= 0) {
+                int waited = 0;
+                bool seenWif = false;
+                int afterWifMs = 0;
+                while (waited < maxWait) {
+                    System.Threading.Thread.Sleep(100);
+                    waited += 100;
+                    try {
+                        System.IO.FileInfo fi = new System.IO.FileInfo(logPath);
+                        if (fi.Exists && fi.Length > startLen) {
+                            using (System.IO.FileStream fs = new System.IO.FileStream(logPath, System.IO.FileMode.Open, System.IO.FileAccess.Read, System.IO.FileShare.ReadWrite | System.IO.FileShare.Delete)) {
+                                fs.Seek(startLen, System.IO.SeekOrigin.Begin);
+                                int toRead = (int)Math.Min(65536, fi.Length - startLen);
+                                byte[] buf = new byte[toRead];
+                                int n = fs.Read(buf, 0, toRead);
+                                string tail = Encoding.UTF8.GetString(buf, 0, n);
+                                if (tail.IndexOf("SetWIFProvider called with wifProvider", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                                    tail.IndexOf("SetProjectID called with projectID", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                                    tail.IndexOf("Auth succeeded, refreshing features", StringComparison.OrdinalIgnoreCase) >= 0) {
+                                    seenWif = true;
+                                }
+                                if (seenWif) {
+                                    if (tail.IndexOf("State refresh took", StringComparison.OrdinalIgnoreCase) >= 0 || afterWifMs >= 400) {
+                                        break;
+                                    }
+                                    afterWifMs += 100;
+                                }
+                            }
+                        }
+                    } catch {}
+                }
+            } else if (maxWait > 0) {
+                System.Threading.Thread.Sleep(maxWait);
+            }
+            return true;
+        } finally {
+            if (!string.IsNullOrEmpty(restoreUnifiedSecret)) {
+                try { Write("gemini:antigravity-unified", "antigravity-unified", restoreUnifiedSecret); } catch {}
+            }
+            if (!string.IsNullOrEmpty(restoreLegacySecret)) {
+                try { Write("gemini:antigravity", "antigravity", restoreLegacySecret); } catch {}
+            }
+            for (int i = 0; i < handles.Length; i++) {
+                if (handles[i] != IntPtr.Zero) {
+                    try { NtResumeProcess(handles[i]); } catch {}
+                    try { CloseHandle(handles[i]); } catch {}
+                }
+            }
+        }
+    }
 }
 `;
 
@@ -233,8 +314,15 @@ export function readWinCredToken(force = false) {
       Add-Type -TypeDefinition @'
 ${WINCRED_CSHARP}
 '@
-      $val = [WinCred]::Read('gemini:antigravity')
-      if ($null -ne $val) { [Console]::Out.Write($val) }
+      $uVal = [WinCred]::Read('${WINCRED_UNIFIED_TARGET}')
+      $lVal = [WinCred]::Read('${WINCRED_LEGACY_TARGET}')
+      $outVal = $null
+      if (-not [string]::IsNullOrWhiteSpace($uVal) -and $uVal.TrimStart().StartsWith('{')) {
+        $outVal = $uVal
+      } elseif (-not [string]::IsNullOrWhiteSpace($lVal)) {
+        $outVal = $lVal
+      }
+      if ($null -ne $outVal) { [Console]::Out.Write($outVal) }
     `;
     const out = execFileSync("powershell.exe", ["-NoProfile", "-Command", ps], {
       encoding: "utf8",
@@ -251,26 +339,30 @@ ${WINCRED_CSHARP}
 }
 
 export function writeWinCredToken(storedTokenObj) {
-  const jsonStr = JSON.stringify(storedTokenObj);
-  const b64 = Buffer.from(jsonStr, "utf8").toString("base64");
+  const legacyStr = JSON.stringify(storedTokenObj);
+  const unifiedStr = JSON.stringify(buildUnifiedWinCredPayload(storedTokenObj));
+  const legacyB64 = Buffer.from(legacyStr, "utf8").toString("base64");
+  const unifiedB64 = Buffer.from(unifiedStr, "utf8").toString("base64");
   const ps = `
     Add-Type -TypeDefinition @'
 ${WINCRED_CSHARP}
 '@
-    $json = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('${b64}'))
-    $ok = [WinCred]::Write('gemini:antigravity', 'antigravity', $json)
-    if (-not $ok) { throw "CredWrite failed" }
+    $uJson = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('${unifiedB64}'))
+    $lJson = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('${legacyB64}'))
+    $okU = [WinCred]::Write('${WINCRED_UNIFIED_TARGET}', '${WINCRED_UNIFIED_USER}', $uJson)
+    $okL = [WinCred]::Write('${WINCRED_LEGACY_TARGET}', '${WINCRED_LEGACY_USER}', $lJson)
+    if (-not $okU -and -not $okL) { throw "CredWrite failed" }
   `;
   execFileSync("powershell.exe", ["-NoProfile", "-Command", ps], {
     encoding: "utf8",
     timeout: 6000,
     windowsHide: true
   });
-  cachedWinCred = storedTokenObj;
+  cachedWinCred = buildUnifiedWinCredPayload(storedTokenObj);
   cachedWinCredAt = Date.now();
   try {
     if (fs.existsSync(JETSKI_TOKEN_FILE)) {
-      fs.writeFileSync(JETSKI_TOKEN_FILE, jsonStr, { encoding: "utf8", mode: 0o600 });
+      fs.writeFileSync(JETSKI_TOKEN_FILE, legacyStr, { encoding: "utf8", mode: 0o600 });
     }
   } catch {}
 }
@@ -296,10 +388,14 @@ export function writeWinCredIsolatedForProcess(
     writeWinCredToken(tempTokenObj);
     return false;
   }
-  const tempStr = JSON.stringify(tempTokenObj);
-  const restoreStr = alignedRestore ? JSON.stringify(alignedRestore) : "";
-  const tempB64 = Buffer.from(tempStr, "utf8").toString("base64");
-  const restoreB64 = Buffer.from(restoreStr, "utf8").toString("base64");
+  const tempLegacyStr = JSON.stringify(tempTokenObj);
+  const tempUnifiedStr = JSON.stringify(buildUnifiedWinCredPayload(tempTokenObj));
+  const restoreLegacyStr = alignedRestore ? JSON.stringify(alignedRestore) : "";
+  const restoreUnifiedStr = alignedRestore ? JSON.stringify(buildUnifiedWinCredPayload(alignedRestore)) : "";
+  const tempLegacyB64 = Buffer.from(tempLegacyStr, "utf8").toString("base64");
+  const tempUnifiedB64 = Buffer.from(tempUnifiedStr, "utf8").toString("base64");
+  const restoreLegacyB64 = Buffer.from(restoreLegacyStr, "utf8").toString("base64");
+  const restoreUnifiedB64 = Buffer.from(restoreUnifiedStr, "utf8").toString("base64");
   const logB64 = Buffer.from(String(watchLogFile || ""), "utf8").toString("base64");
   const pidListExpr = cleanPids.length > 0 ? `@(${cleanPids.join(",")})` : "@()";
   const maxWaitMs = Number(holdMs) || 5800;
@@ -307,12 +403,14 @@ export function writeWinCredIsolatedForProcess(
     Add-Type -TypeDefinition @'
 ${WINCRED_CSHARP}
 '@
-    $tJson = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('${tempB64}'))
-    $rJson = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('${restoreB64}'))
+    $tuJson = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('${tempUnifiedB64}'))
+    $tlJson = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('${tempLegacyB64}'))
+    $ruJson = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('${restoreUnifiedB64}'))
+    $rlJson = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('${restoreLegacyB64}'))
     $logPath = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('${logB64}'))
     [int[]]$pids = ${pidListExpr}
-    $ok = [WinCred]::WriteIsolated('gemini:antigravity', 'antigravity', $tJson, $rJson, $pids, ${maxWaitMs}, $logPath)
-    if (-not $ok) { throw "WriteIsolated failed" }
+    $ok = [WinCred]::WriteIsolatedDual($tuJson, $tlJson, $ruJson, $rlJson, $pids, ${maxWaitMs}, $logPath)
+    if (-not $ok) { throw "WriteIsolatedDual failed" }
   `;
   execFileSync("powershell.exe", ["-NoProfile", "-Command", ps], {
     encoding: "utf8",
@@ -320,8 +418,8 @@ ${WINCRED_CSHARP}
     windowsHide: true
   });
   const finalCred = alignedRestore || tempTokenObj;
-  const finalStr = alignedRestore ? restoreStr : tempStr;
-  cachedWinCred = finalCred;
+  const finalStr = alignedRestore ? restoreLegacyStr : tempLegacyStr;
+  cachedWinCred = buildUnifiedWinCredPayload(finalCred);
   cachedWinCredAt = Date.now();
   try {
     if (fs.existsSync(JETSKI_TOKEN_FILE)) {

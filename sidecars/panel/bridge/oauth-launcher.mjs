@@ -177,6 +177,7 @@ export function prepareAntigravityRestartPlan(ctx = null, opts = {}) {
     ? getInstanceTokenFilePath(userDataDir)
     : JETSKI_TOKEN_FILE;
   const tokenContent = opts?.tokenObj ? JSON.stringify(opts.tokenObj) : "";
+  const unifiedTokenContent = opts?.tokenObj ? JSON.stringify({ ...opts.tokenObj, unified: true }) : "";
   const stateVscdbPath = userDataDir ? path.join(userDataDir, "User", "globalStorage", "state.vscdb") : "";
   const vscdbPayload = opts?.tokenObj
     ? buildStateVscdbSyncPayload(opts.tokenObj, opts.email || "", opts.gcpProjectId || "")
@@ -434,7 +435,8 @@ export function prepareAntigravityRestartPlan(ctx = null, opts = {}) {
     lsPid: Number(opts?.lsPid || 0),
     appStoragePath,
     tokenFilePath: String(tokenFilePath || ""),
-    tokenContent
+    tokenContent,
+    unifiedTokenContent
   };
   fs.writeFileSync(configPath, JSON.stringify(restartCfg, null, 2), "utf8");
 
@@ -494,13 +496,12 @@ export function prepareAntigravityRestartPlan(ctx = null, opts = {}) {
     "      if (-not $isoPids.Contains($pidVal)) { [void]$set.Add($pidVal) }",
     "    }",
     "  }",
-    "  return $set",
+    "  return ,$set",
     "}",
     "Start-Sleep -Milliseconds 600",
     "$targetPids = Get-MatchingInstancePids $cfg $true",
-    "if ($targetPids.Count -gt 0) {",
-    "  $pidArray = [int[]]::new($targetPids.Count)",
-    "  $targetPids.CopyTo($pidArray)",
+    "[int[]]$pidArray = @($targetPids | ForEach-Object { [int]$_ } | Where-Object { $_ -gt 0 } | Sort-Object -Unique)",
+    "if ($pidArray.Count -gt 0) {",
     "  Write-RestartLog (\"stopping pids: \" + ($pidArray -join ','))",
     "  Stop-Process -Id $pidArray -Force -ErrorAction SilentlyContinue",
     "  Wait-Process -Id $pidArray -Timeout 4 -ErrorAction SilentlyContinue",
@@ -508,8 +509,9 @@ export function prepareAntigravityRestartPlan(ctx = null, opts = {}) {
     "$cleanExit = $false",
     "for ($w = 0; $w -lt 24; $w++) {",
     "  $remPids = Get-MatchingInstancePids $cfg $false",
-    "  if ($remPids.Count -eq 0) { $cleanExit = $true; break }",
-    "  foreach ($rp in $remPids) { Stop-Process -Id ([int]$rp) -Force -ErrorAction SilentlyContinue }",
+    "  [int[]]$remArray = @($remPids | ForEach-Object { [int]$_ } | Where-Object { $_ -gt 0 })",
+    "  if ($remArray.Count -eq 0) { $cleanExit = $true; break }",
+    "  foreach ($rp in $remArray) { Stop-Process -Id $rp -Force -ErrorAction SilentlyContinue }",
     "  Start-Sleep -Milliseconds 250",
     "}",
     "Write-RestartLog (\"process exit check clean=\" + $cleanExit)",
@@ -589,18 +591,25 @@ export function prepareAntigravityRestartPlan(ctx = null, opts = {}) {
     "'@",
     "  $credErr = $null",
     "  try { Add-Type -TypeDefinition $credSrc -ErrorAction Stop } catch { $credErr = $_.Exception.Message }",
-    "  $credOk = $false",
+    "  $unifiedOk = $false",
+    "  $legacyOk = $false",
     "  $secretText = [string]$cfg.tokenContent",
-    "  $expectedBytes = $utf8NoBom.GetByteCount($secretText)",
+    "  $unifiedText = if ($cfg.unifiedTokenContent) { [string]$cfg.unifiedTokenContent } else { $secretText }",
+    "  $expectedUnifiedBytes = $utf8NoBom.GetByteCount($unifiedText)",
+    "  $expectedLegacyBytes = $utf8NoBom.GetByteCount($secretText)",
     "  for ($cTry = 0; $cTry -lt 3; $cTry++) {",
     "    try {",
-    "      if ([AgyWinCredRestart]::Write('gemini:antigravity', 'antigravity', $secretText) -and [AgyWinCredRestart]::Verify('gemini:antigravity', $expectedBytes)) {",
-    "        $credOk = $true; break",
+    "      if (-not $unifiedOk -and [AgyWinCredRestart]::Write('gemini:antigravity-unified', 'antigravity-unified', $unifiedText) -and [AgyWinCredRestart]::Verify('gemini:antigravity-unified', $expectedUnifiedBytes)) {",
+    "        $unifiedOk = $true",
     "      }",
+    "      if (-not $legacyOk -and [AgyWinCredRestart]::Write('gemini:antigravity', 'antigravity', $secretText) -and [AgyWinCredRestart]::Verify('gemini:antigravity', $expectedLegacyBytes)) {",
+    "        $legacyOk = $true",
+    "      }",
+    "      if ($unifiedOk -and $legacyOk) { break }",
     "    } catch { $credErr = $_.Exception.Message }",
     "    Start-Sleep -Milliseconds 150",
     "  }",
-    "  Write-RestartLog (\"wincred ok=\" + $credOk + $(if ($credErr) { \" err=\" + $credErr } else { \"\" }))",
+    "  Write-RestartLog (\"wincred unified ok=\" + $unifiedOk + \" legacy ok=\" + $legacyOk + $(if ($credErr) { \" err=\" + $credErr } else { \"\" }))",
     "}",
     "$env:APPDATA = [string]$cfg.appDataDir",
     "$env:LOCALAPPDATA = [string]$cfg.localAppDataDir",

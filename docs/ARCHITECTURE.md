@@ -8,7 +8,7 @@
 
 本扩展运行于 <b>Google Antigravity 2.0</b> 桌面客户端环境，由两大协同组件构成：
 - <b>前置路由与自愈钩子（relay-hook.cjs）</b>：挂载于宿主 `PreInvocation` 与 `Stop` 生命周期事件，负责在每次对话推理前确保 Sidecar 服务在线，结合 `language_server.log` 字节尾漂移检测将本地透明反向代理地址实时同步至 `language_server.exe`。
-- <b>Sidecar 常驻微服务与可视化面板（sidecars/panel/）</b>：采用原生免构建前后端物理解耦架构，同时监听宿主动态分配端口与固定 `8089` 端口，并在内部自举启动 CloudCode 本地透明反向代理（默认 `8091` 端口，支持 `8091..8099` 及随机端口自动回退）与 `3s` 漂移看门狗。
+- <b>Sidecar 常驻微服务与可视化面板（sidecars/panel/）</b>：采用原生免构建前后端物理解耦架构，同时监听宿主动态分配端口与固定 `8089` 端口，并在内部自举启动 CloudCode 本地透明反向代理（默认 `8091` 端口，支持 `8091..8099` 及随机端口自动回退）与 `2s` 漂移看门狗。
 
 ### 1.1 模块化工程目录树
 
@@ -65,7 +65,7 @@ antigravity-relay/
 |  +-------------+-------------+       +--------------+--------------+  |
 |                |                                    |                 |
 +----------------|------------------------------------|-----------------+
-                 | SetCloudCodeURL + 3s 漂移自愈       | HTTP + SSE
+                 | SetCloudCodeURL + 2s 漂移自愈       | HTTP + SSE
                  v                                    v
 +-----------------------------------------------------------------------+
 |              Antigravity Relay Sidecar (Port 8089 & Proxy)            |
@@ -106,12 +106,12 @@ antigravity-relay/
 
 ### 3.1 第一层：独立通道池「启用」切换、四重登录态同步与双模式签名剥离
 当用户在「通道与账号管理」点击某张卡片的「启用」按钮时：
-1. <b>Antigravity 2.29+ 四重登录态同步与单实例无感自重启</b>：显式设置凭据 `auth_method: "consumer"` 或 `auth_method: "gcp"`，原子同步写入 Win32 `CredWriteW`（或隔离实例令牌文件）、`state.vscdb` Protobuf Sentinel、`google.geminicodeassist` 与 `app_storage.json`；跨通道切换（个人 $\leftrightarrow$ `GCP`）时通过 WMI 仅重启当前目标实例并在新进程拉起前二次覆写防回写覆盖。
+1. <b>Antigravity 2.29+ / 2.43.1+ 四重登录态双轨同步与单实例无感自重启</b>：显式设置凭据 `auth_method: "consumer"` 或 `auth_method: "gcp"`，优先读取 `gemini:antigravity-unified` 并向后回退 `gemini:antigravity`，写入时经 Win32 `CredWriteW` 同步双写 `gemini:antigravity-unified`（含 `"unified": true`）与旧键 `gemini:antigravity`（或隔离实例双写），同步落盘 `state.vscdb` Protobuf Sentinel、`google.geminicodeassist` 与 `app_storage.json`；离线重启脚本通过 `return ,$set` 与 `[int[]]` 安全枚举并终止目标实例进程，再经 WMI 静默拉起并在启动前二次覆写防回写覆盖。
 2. <b>会话级签名归属检测与离线 Protobuf 无损剥离</b>：在读取 `transcript.jsonl` 统计的同时检测 `.db` / `.db-wal` 思考签名归属（内置 `readOk` 锁守卫）；「清除签名」下拉菜单支持清理当前会话或全项目错配签名，提交事务后强制执行 `PRAGMA wal_checkpoint(TRUNCATE);` 防 `.db-wal` 反弹。
 
 ### 3.2 第二层：个人通道本地透明反向代理、漂移自愈与自动重试引擎
 当主界面处于任意个人通道时，底部「模型算力路由」在不重载界面的前提下完成跨个人账号算力接力（`GCP` 通道完全独立）：
-1. <b>`SetCloudCodeURL` 本地代理挂载、存活探活门禁与漂移自愈机制</b>：Sidecar 启动时按 `[8091..8099, 0]` 绑定本地回环端口，并在 `cloudcode-proxy.mjs`、`ls-bridge.mjs`、`relay-hook.cjs` 与 `wincred-ls.mjs` 中全链路放行任意合法高端口（`1024..65535`）；任何路径在调用 `SetCloudCodeURL` 指向本地代理前强制先执行 `/__agy_proxy_ping`（`350ms` 超时）探活门禁，彻底杜绝将未就绪或失效的 `8091` 死端口推给宿主导致 `connectex` 模型加载失败。由于宿主客户端重连或 `[AuthProvider] SetProjectID` / `SetUserTier` 事件可能将 `language_server` 重置回直连 `https://daily-cloudcode-pa.googleapis.com`，系统共享 64KB 日志尾漂移检测（`hasLsDriftedToDirectCloudCodeUrl`，同时识别直连 URL 漂移与失效本地端口 `connectex`/`connection refused` 报错），配合 Sidecar `3s` `statSync` 低开销看门狗（`startCloudCodeUrlDriftWatchdog`）以及缩减至 `120s` 的同步缓存窗口实时重挂真实存活的代理地址。
+1. <b>`SetCloudCodeURL` 本地代理挂载、存活探活门禁、2.43.1+ 静默漂移自愈与家族去 4 归一</b>：Sidecar 启动时按 `[8091..8099, 0]` 绑定本地回环端口，全链路放行任意合法高端口（`1024..65535`），并在调用 `SetCloudCodeURL` 前强制执行 `/__agy_proxy_ping`（`350ms` 超时）探活门禁，杜绝向宿主推送死端口导致 `connectex` 报错。针对 2.43.1+ 自主 `/v1internal:loadCodeAssist` 与 `UseAICodeMendel` 会静默重置直连且 HTTP 429 不记录直连 URL 的陷阱：① 本地代理处理自主 `loadCodeAssist` 后（距上次同步 `> 8s`、`15s` 防抖）延迟 `200ms` 强制重挂 `SetCloudCodeURL`；② 共享 64KB 日志尾检测 `hasLsDriftedToDirectCloudCodeUrl` 仅以 `SetCloudCodeURL` 与本地推理端点（禁以 `loadCodeAssist`）作为锚点，覆盖 `UseAICodeMendel routing switch changed`、`Auth succeeded, refreshing features`、`HTTP 429` / `RESOURCE_EXHAUSTED (code 429)` 与 `connectex` 漂移信号；③ 配合 Sidecar `2s` `statSync` 看门狗（`4s` 防抖）与 `45s` 保活窗口实时重挂；④ 跨 `channel-catalog.mjs`、`route-selector.mjs`、`cloudcode-proxy.mjs` 与 `relay-hook.cjs` 将 `Gemini 4 X` 与 `Gemini X` 等价归一，确保客户端模型更名后路由零失配。
 2. <b>全账号候选池 2 层自动轮询与低等级优先耗尽回退开关</b>：全池自动轮询（`auto_poll`）按「先周限额重置时间、再 5 小时限额重置时间」两层排序选路（同窗口锁定当前激活账号防跳变）；开启 `routing.tierFallbackToAny` 时，指定等级或指定账号耗尽 / 429 将按低等级优先顺序（`Free -> Plus -> Trial Pro -> Paid Pro -> Ultra`，同等级内仍按双层重置时间优先）跨号兜底以节省高阶付费额度。
 3. <b>429 / 5xx / 网络异常可中断退避重试引擎（`autoRetryOnTransientError`）</b>：由模型路由卡片中第二个胶囊开关控制（默认 `true`）。请求执行前绑定 `req.on("aborted")` 与 `res.on("close")` 取消监听（`sleepAbortable`）；按三类故障分配独立预算重试（未开始回写响应头前生效）：① 网络断连/超时最多 3 次退避 `[800, 1800, 3200]ms`；② 上游 `500/502/503/504` 最多 3 次退避 `[1000, 2200, 4000]ms`；③ 池内全部账号均遇 `429` 耗尽故障转移后，最多 2 次依据响应头 `Retry-After`（限幅 `[500, 6000]ms`）或 `[1500, 3000]ms` 退避冷却，清空 `excludedIds` 后重跑完整选路。
 4. <b>拦截 `/v1internal:fetchAvailableModels` 防 `0%` 锁死</b>：当主号配额归零但路由已配置可用个人号时自动注入目标余额百分比解除前端置灰；同时遵循 `GCP` 与个人通道上游网关、进程缓存锁及 Tink 密钥域三大物理边界，严格禁止反代直跨 `GCP`。

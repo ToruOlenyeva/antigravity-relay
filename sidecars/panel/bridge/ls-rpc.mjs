@@ -10,6 +10,7 @@ import {
   INSTANCES_ROOT_DIR,
   LS_LOG_FILE,
   readRelayConfig,
+  writeRelayConfig,
   resolveCurrentInstanceContext,
   readInstanceDescriptor,
   getInstanceMeta

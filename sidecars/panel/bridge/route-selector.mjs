@@ -14,6 +14,8 @@ import {
   resolvePersonalCompanionProjectId,
   getCloudCodeHostnameForPool,
   stripModelVariantSuffix,
+  canonicalizeModelFamilyForMatch,
+  isSameModelFamily,
   deriveCloudCodeSlugFromLabel,
   findQuotaGroupForModel,
   isGuessedOrchestratorSlug,
@@ -369,8 +371,11 @@ export function selectBestPersonalRouteCandidate(baseFamily, cfg, excludedIds = 
         const models = poolQuota.availableModels || [];
         const matched = models.find((m) => {
           const id = (m.modelId || m.label || "").toLowerCase();
-          if (id === targetLower) return true;
-          return Array.isArray(m.variantIds) && m.variantIds.some((v) => String(v).toLowerCase() === targetLower);
+          if (id === targetLower || isSameModelFamily(id, targetLower)) return true;
+          return Array.isArray(m.variantIds) && m.variantIds.some((v) => {
+            const vl = String(v).toLowerCase();
+            return vl === targetLower || isSameModelFamily(vl, targetLower);
+          });
         });
         if (!matched && targetLower) {
           if (!effectiveAllowGroupFallback) continue;
@@ -469,8 +474,11 @@ export function selectPinnedPersonalAccountCandidate(pinnedAcc, baseFamily, cfg,
     const models = poolQuota.availableModels || [];
     const matched = models.find((m) => {
       const id = (m.modelId || m.label || "").toLowerCase();
-      if (id === targetLower) return true;
-      return Array.isArray(m.variantIds) && m.variantIds.some((v) => String(v).toLowerCase() === targetLower);
+      if (id === targetLower || isSameModelFamily(id, targetLower)) return true;
+      return Array.isArray(m.variantIds) && m.variantIds.some((v) => {
+        const vl = String(v).toLowerCase();
+        return vl === targetLower || isSameModelFamily(vl, targetLower);
+      });
     });
     if (!matched && targetLower) return null;
     if (getActiveQuotaExhaustedEntry(pinnedAcc, baseFamily, matched)) return null;
@@ -598,12 +606,20 @@ function lookupRouteEntryForKey(routeMap, candidateKey) {
   const clean = String(candidateKey).trim();
   const lower = clean.toLowerCase();
   const norm = lower.replace(/[-_\s]+/g, " ").trim();
+  const canon = canonicalizeModelFamilyForMatch(clean);
   if (routeMap[clean]) return { key: clean, routeSpec: routeMap[clean] };
   if (routeMap[lower]) return { key: lower, routeSpec: routeMap[lower] };
   for (const [k, v] of Object.entries(routeMap)) {
     const kl = String(k || "").trim().toLowerCase();
     if (kl === lower || kl.replace(/[-_\s]+/g, " ").trim() === norm) {
       return { key: k, routeSpec: v };
+    }
+  }
+  if (canon) {
+    for (const [k, v] of Object.entries(routeMap)) {
+      if (canonicalizeModelFamilyForMatch(k) === canon) {
+        return { key: k, routeSpec: v };
+      }
     }
   }
   return null;
@@ -622,13 +638,21 @@ function isModelVisibleInAnyAccount(cfg, rawModel, baseFamily) {
       .map((x) => String(x || "").trim().toLowerCase())
       .filter(Boolean)
   );
+  const needleCanons = new Set(
+    [rawModel, baseFamily]
+      .map((x) => canonicalizeModelFamilyForMatch(x))
+      .filter(Boolean)
+  );
   for (const acc of Object.values(cfg?.accounts || {})) {
     const lists = [acc?.cachedQuota?.availableModels, acc?.cachedQuotaByPool?.daily?.availableModels];
     for (const list of lists) {
       for (const m of (list || [])) {
         const lbl = String(m?.modelId || m?.label || "").trim().toLowerCase();
-        if (needles.has(lbl)) return true;
-        if (Array.isArray(m?.variantIds) && m.variantIds.some((v) => needles.has(String(v).trim().toLowerCase()))) {
+        if (needles.has(lbl) || needleCanons.has(canonicalizeModelFamilyForMatch(lbl))) return true;
+        if (Array.isArray(m?.variantIds) && m.variantIds.some((v) => {
+          const vl = String(v).trim().toLowerCase();
+          return needles.has(vl) || needleCanons.has(canonicalizeModelFamilyForMatch(vl));
+        })) {
           return true;
         }
       }
@@ -638,6 +662,9 @@ function isModelVisibleInAnyAccount(cfg, rawModel, baseFamily) {
 }
 
 function resolveActiveFlashRoutingFamily(cfg) {
+  if (isModelVisibleInAnyAccount(cfg, "Gemini Hydrogen", "Gemini Hydrogen")) {
+    return "Gemini Hydrogen";
+  }
   if (isModelVisibleInAnyAccount(cfg, "Gemini 4 Hydrogen", "Gemini 4 Hydrogen")) {
     return "Gemini 4 Hydrogen";
   }
@@ -655,12 +682,13 @@ function resolveActiveFlashRoutingFamily(cfg) {
       }
     }
   }
-  return "Gemini 4 Hydrogen";
+  return "Gemini Hydrogen";
 }
 
 function resolveFlashHelperRouteSpec(routeMap, activeFlashFamily) {
   const candidates = [
     routeMap?.[activeFlashFamily],
+    routeMap?.["Gemini Hydrogen"],
     routeMap?.["Gemini 4 Hydrogen"],
     routeMap?.["Gemini 3.8 Flash"]
   ];
@@ -689,7 +717,13 @@ export function resolveInternalHelperRoute(rawModel, baseFamily, cfg) {
     /^gemini[-_\s0-9.]*(?:flash|lite)/i.test(famLower) ||
     /flash[-_\s]*worker/i.test(rawLower);
 
-  const explicit = routeMap[fam] || routeMap[raw] || routeMap[rawLower] || routeMap[rawUpper];
+  const explicit =
+    routeMap[fam] ||
+    routeMap[raw] ||
+    routeMap[rawLower] ||
+    routeMap[rawUpper] ||
+    lookupRouteEntryForKey(routeMap, fam)?.routeSpec ||
+    "";
   if (explicit) {
     const visibleInAccounts = isModelVisibleInAnyAccount(cfg, raw, fam);
     if (!visibleInAccounts && isFlashLike) {
@@ -777,8 +811,11 @@ export function isPersonalAccountLowQuotaForModel(acc, modelOrFamily, poolKey, c
   const models = poolQuota.availableModels || [];
   const matched = models.find((m) => {
     const id = (m.modelId || m.label || "").toLowerCase();
-    if (id === targetLower) return true;
-    return Array.isArray(m.variantIds) && m.variantIds.some((v) => String(v).toLowerCase() === targetLower);
+    if (id === targetLower || isSameModelFamily(id, targetLower)) return true;
+    return Array.isArray(m.variantIds) && m.variantIds.some((v) => {
+      const vl = String(v).toLowerCase();
+      return vl === targetLower || isSameModelFamily(vl, targetLower);
+    });
   }) || null;
 
   if (!matched && !findQuotaGroupForModel(poolQuota.quotaGroups || [], targetLower, null)) {
