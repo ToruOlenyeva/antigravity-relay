@@ -713,10 +713,17 @@ export function writeRelayConfig(cfg) {
               ((Array.isArray(q.quotaGroups) && q.quotaGroups.length > 0) ||
                (q.probedVia === "cloudcode_http" && Array.isArray(q.availableModels) && q.availableModels.length > 0))
             );
+            const hasNonEmptyGroups = (q) => Boolean(
+              q &&
+              typeof q === "object" &&
+              Array.isArray(q.quotaGroups) &&
+              q.quotaGroups.length > 0
+            );
             if (diskCfg.accounts && typeof diskCfg.accounts === "object" && cfg.accounts && typeof cfg.accounts === "object") {
               for (const [accId, diskAcc] of Object.entries(diskCfg.accounts)) {
                 const memAcc = cfg.accounts[accId];
                 if (!memAcc || !diskAcc) continue;
+                const memIsGcp = Boolean(memAcc.channelType === "gcp" || memAcc.gcpProjectId);
                 const diskUpdated = Number(diskAcc.cachedQuota?.updatedAt || 0);
                 const memUpdated = Number(memAcc.cachedQuota?.updatedAt || 0);
                 const diskErrAt = Number(diskAcc.lastProbeError?.at || 0);
@@ -737,11 +744,19 @@ export function writeRelayConfig(cfg) {
                     if (diskAcc.tierConfirmed) memAcc.tierConfirmed = true;
                     if (diskAcc.tierRaw) memAcc.tierRaw = diskAcc.tierRaw;
                   }
+                } else if (
+                  tierCompatible &&
+                  !memIsGcp &&
+                  hasNonEmptyGroups(diskAcc.cachedQuota) &&
+                  memAcc.cachedQuota &&
+                  !hasNonEmptyGroups(memAcc.cachedQuota) &&
+                  memErrAt <= diskUpdated
+                ) {
+                  memAcc.cachedQuota.quotaGroups = diskAcc.cachedQuota.quotaGroups;
                 }
                 if (diskAcc.companionProjectId && !memAcc.companionProjectId) {
                   memAcc.companionProjectId = diskAcc.companionProjectId;
                 }
-                const memIsGcp = Boolean(memAcc.channelType === "gcp" || memAcc.gcpProjectId);
                 const diskTok = diskAcc.storedToken;
                 const diskTokIsGcp = Boolean(diskTok && (diskTok.project_id || diskTok.auth_method === "gcp" || diskTok.auth_method === "adc"));
                 const diskTokMatchesChannel = Boolean(diskTok?.token?.access_token) && (memIsGcp ? diskTokIsGcp : !diskTokIsGcp);
@@ -788,6 +803,15 @@ export function writeRelayConfig(cfg) {
                         (!mPool || (dUpd > mUpd && (dValid || !mValid)) || (!mValid && dValid && memErrAt <= dUpd))
                       ) {
                         memAcc.cachedQuotaByPool[poolKey] = dPool;
+                      } else if (
+                        poolTierCompatible &&
+                        !memIsGcp &&
+                        hasNonEmptyGroups(dPool) &&
+                        mPool &&
+                        !hasNonEmptyGroups(mPool) &&
+                        memErrAt <= dUpd
+                      ) {
+                        mPool.quotaGroups = dPool.quotaGroups;
                       }
                     }
                   }

@@ -582,9 +582,21 @@ export async function reconcileLiveModelsAndQuotas({
           delete cfg.accounts[detectedChannelId].routeBlockedReason;
         }
       }
+      const liveLsQuotaGroups = (lsModeMatches && Array.isArray(quotaGroups) && quotaGroups.length > 0) ? quotaGroups : [];
       const probeSucceeded = Boolean(!freshAcc?.lastProbeError && isValidPersonalSnapshot(probed));
       if (probeSucceeded) {
-        quotaGroups = Array.isArray(probed.quotaGroups) ? probed.quotaGroups : [];
+        const probedGroups = Array.isArray(probed.quotaGroups) ? probed.quotaGroups : [];
+        if (probedGroups.length > 0) {
+          quotaGroups = probedGroups;
+        } else if (liveLsQuotaGroups.length > 0) {
+          quotaGroups = liveLsQuotaGroups;
+          probed.quotaGroups = liveLsQuotaGroups;
+          if (cfg.accounts[detectedChannelId].cachedQuotaByPool?.[activePool]) {
+            cfg.accounts[detectedChannelId].cachedQuotaByPool[activePool].quotaGroups = liveLsQuotaGroups;
+          }
+        } else {
+          quotaGroups = [];
+        }
         if (Array.isArray(probed.availableModels) && probed.availableModels.length > 0) {
           const combinedModels = liveLsPersonalModels.length > 0
             ? enrichLiveLsWithCloudMetadata(
@@ -626,19 +638,23 @@ export async function reconcileLiveModelsAndQuotas({
       }
     } else if (detCached) {
       const liveLsHasGroups = Boolean(lsModeMatches && Array.isArray(quotaGroups) && quotaGroups.length > 0);
+      const cachedHasGroups = Boolean(Array.isArray(detCached.quotaGroups) && detCached.quotaGroups.length > 0);
       const cachedUpdated = Number(detCached?.updatedAt || 0);
       const preferCachedOverLs = Boolean(
         !liveLsHasGroups ||
-        (skipPersonalProbe && cachedUpdated > 0 && (Date.now() - cachedUpdated) < 15000)
+        (cachedHasGroups && skipPersonalProbe && cachedUpdated > 0 && (Date.now() - cachedUpdated) < 15000)
       );
       if (preferCachedOverLs) {
-        quotaGroups = Array.isArray(detCached.quotaGroups) ? detCached.quotaGroups : [];
+        quotaGroups = cachedHasGroups ? detCached.quotaGroups : [];
       } else {
-        // 本地 language_server RPC 已有最新实时分组额度时保留实时值并回写内存快照
+        // 本地 language_server RPC 已有最新实时分组额度时保留实时值并回写内存快照（同时自愈 cachedQuotaByPool）
         const groupsChanged = !detCached.updatedAt || JSON.stringify(detCached.quotaGroups || []) !== JSON.stringify(quotaGroups);
+        const nextUpdatedAt = groupsChanged ? Date.now() : (detCached.updatedAt || Date.now());
         detCached.quotaGroups = quotaGroups;
-        if (groupsChanged) {
-          detCached.updatedAt = Date.now();
+        detCached.updatedAt = nextUpdatedAt;
+        if (cfg.accounts[detectedChannelId].cachedQuotaByPool?.[activePool]) {
+          cfg.accounts[detectedChannelId].cachedQuotaByPool[activePool].quotaGroups = quotaGroups;
+          cfg.accounts[detectedChannelId].cachedQuotaByPool[activePool].updatedAt = nextUpdatedAt;
         }
       }
       if (lsModeMatches && availableModels.length > 0) {

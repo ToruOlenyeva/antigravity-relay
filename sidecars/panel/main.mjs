@@ -168,17 +168,22 @@ let latestOAuthEventAt = 0;
 function computeRelaySnapshotSignature(snapshot) {
   if (!snapshot || typeof snapshot !== "object") return "";
   const activeId = snapshot.activeAccount?.channelId || snapshot.activeAccount?.id || "";
+  const sigGroups = (list) => (Array.isArray(list)
+    ? list.map((g) => {
+        const bSig = Array.isArray(g?.buckets)
+          ? g.buckets.map((b) => `${b.bucketId || b.window || ""}:${b.remainingPct ?? ""}:${b.resetTime || ""}`).join("/")
+          : "";
+        return `${g?.id || g?.displayName || ""}=[${bSig}]`;
+      }).join(",")
+    : "");
   const accountsSig = Array.isArray(snapshot.accounts)
     ? snapshot.accounts.map((a) => {
-        const groups = Array.isArray(a.quotaGroups)
-          ? a.quotaGroups.map((g) => `${g.groupKey || g.label || ""}:${g.remainingPercent ?? g.remainingFraction ?? ""}:${g.resetTime || ""}`).join(",")
-          : "";
-        return `${a.channelId || a.id || ""}|${a.tierCode || ""}|${a.lastProbeError?.code || a.lastProbeError?.message || ""}|${groups}`;
+        const groups = sigGroups(a.cachedQuota?.quotaGroups || a.quotaGroups);
+        const errSig = `${a.authExpired ? 1 : 0}:${a.lastProbeError?.category || ""}:${a.lastProbeError?.status || ""}:${a.lastProbeError?.message || ""}`;
+        return `${a.channelId || a.id || ""}|${a.tierCode || ""}:${a.tierSubCode || ""}|${errSig}|${groups}`;
       }).join(";")
     : "";
-  const topGroups = Array.isArray(snapshot.quotaGroups)
-    ? snapshot.quotaGroups.map((g) => `${g.groupKey || g.label || ""}:${g.remainingPercent ?? g.remainingFraction ?? ""}:${g.resetTime || ""}`).join(",")
-    : "";
+  const topGroups = sigGroups(snapshot.quotaGroups);
   const tel = snapshot.telemetry || {};
   const telSig = `${tel.fullConversationId || tel.conversationId || ""}:${tel.signatureStatus?.sigType || ""}:${tel.signatureStatus?.mismatched ? 1 : 0}:${Array.isArray(tel.projectConversations) ? tel.projectConversations.length : 0}`;
   const oauthSig = `${snapshot.oauthPending ? 1 : 0}:${snapshot.lastOAuthEvent?.eventId || snapshot.lastOAuthEvent?.email || ""}`;

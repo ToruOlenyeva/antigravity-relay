@@ -442,9 +442,12 @@ async function runProbeChannelQuotaSnapshot(channelId, opts = null) {
         modelsResp = fallbackModels;
       }
     }
-    if (!quotaSummaryResp?.data?.groups?.length && companionPid) {
-      const fallbackQs = await callCloudCodeApi("/v1internal:retrieveUserQuotaSummary", tok, {}, {}, hostName);
-      if (fallbackQs?.data?.groups?.length) {
+    const qsStatus = Number(quotaSummaryResp?.status || 0);
+    const qsIsHardAuthErr = qsStatus === 401 || qsStatus === 403;
+    if (!quotaSummaryResp?.data?.groups?.length && !qsIsHardAuthErr) {
+      const fallbackQsPayload = companionPid ? {} : { project: "aicode-consumers" };
+      const fallbackQs = await callCloudCodeApi("/v1internal:retrieveUserQuotaSummary", tok, fallbackQsPayload, {}, hostName);
+      if (fallbackQs?.data?.groups?.length || fallbackQs?.status === 401 || fallbackQs?.status === 403) {
         quotaSummaryResp = fallbackQs;
       }
     }
@@ -666,11 +669,20 @@ async function runProbeChannelQuotaSnapshot(channelId, opts = null) {
     attemptDiag.quotaError = quotaErrObj?.message || "";
     attemptDiag.quotaErrorObj = quotaErrObj;
 
+    let tierChangedThisAttempt = false;
+    const prevSameTierGroups = (
+      Array.isArray(acc.cachedQuotaByPool?.daily?.quotaGroups) && acc.cachedQuotaByPool.daily.quotaGroups.length > 0
+        ? acc.cachedQuotaByPool.daily.quotaGroups
+        : (Array.isArray(acc.cachedQuota?.quotaGroups) && acc.cachedQuota.quotaGroups.length > 0
+            ? acc.cachedQuota.quotaGroups
+            : [])
+    );
     if (!isGcp && probeRes.tierSourceConfirmed && probeRes.userTier) {
       const confirmedInfo = detectPersonalAccountTier(dailyModels?.data?.models || {}, probeRes.userTier, probeRes.userTier, undefined, "");
       if (confirmedInfo.tierCode && confirmedInfo.tierCode !== "Unknown") {
         const prevTierCode = String(acc.tierCode || acc.cachedQuota?.tierCode || "").trim();
         const tierChanged = Boolean(prevTierCode && prevTierCode !== "Unknown" && prevTierCode !== confirmedInfo.tierCode);
+        if (tierChanged) tierChangedThisAttempt = true;
         acc.tierCode = confirmedInfo.tierCode;
         acc.tierName = confirmedInfo.tierName;
         acc.tierConfirmed = true;
@@ -722,6 +734,33 @@ async function runProbeChannelQuotaSnapshot(channelId, opts = null) {
         false,
         probeRes.userTier
       );
+      const isHardAccountProbeError = (errObj) => {
+        if (!errObj || typeof errObj !== "object") return false;
+        const st = Number(errObj.status || 0);
+        const cat = String(errObj.category || "").trim().toLowerCase();
+        if (
+          st === 401 ||
+          st === 403 ||
+          cat === "auth_expired" ||
+          cat === "license_3501" ||
+          cat === "validation_required" ||
+          cat === "age_verification_required" ||
+          cat === "region_or_eligibility"
+        ) {
+          return true;
+        }
+        return /#3501|valid license|RESTRICTED_AGE|VALIDATION_REQUIRED|verify your account|UNAUTHENTICATED|PERMISSION_DENIED/i.test(
+          `${errObj.reason || ""} ${errObj.apiStatus || ""} ${errObj.message || ""}`
+        );
+      };
+      const hasHardQuotaError = isHardAccountProbeError(quotaErrObj);
+      const hasHardIneligibleError = Boolean(
+        probeRes.loadIneligibleInfo &&
+        ["validation_required", "age_verification_required", "license_3501"].includes(
+          String(probeRes.loadIneligibleInfo.category || "").toLowerCase()
+        )
+      );
+      const hasExistingHardProbeError = isHardAccountProbeError(acc.lastProbeError);
       const hasValidQuotaGroups = Boolean(
         parsedPool &&
         Array.isArray(parsedPool.quotaGroups) &&
@@ -729,12 +768,28 @@ async function runProbeChannelQuotaSnapshot(channelId, opts = null) {
       );
       const hasValidModelsOnly = Boolean(
         !loadErrObj &&
+        !hasHardQuotaError &&
+        !hasHardIneligibleError &&
+        !hasExistingHardProbeError &&
         poolData.modelsResp?.status === 200 &&
         parsedPool &&
         Array.isArray(parsedPool.availableModels) &&
         parsedPool.availableModels.length > 0
       );
       if (parsedPool && (hasValidQuotaGroups || hasValidModelsOnly)) {
+        if (!hasValidQuotaGroups && hasValidModelsOnly && !tierChangedThisAttempt && prevSameTierGroups.length > 0) {
+          parsedPool.quotaGroups = JSON.parse(JSON.stringify(prevSameTierGroups));
+          if (parsedPool.tierCode !== "Free") {
+            parsedPool.availableModels = buildProModelsFromQuotaGroups(
+              parsedPool.quotaGroups,
+              [],
+              parsedPool.availableModels,
+              [],
+              Boolean(parsedPool.hasArgonAccess),
+              cfg
+            );
+          }
+        }
         parsedPool.pool = "daily";
         parsedPool.quotaPool = "daily";
         parsedPool.upstreamHostname = DAILY_HOSTNAME;
